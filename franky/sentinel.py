@@ -6,6 +6,10 @@ import warnings
 from .transcript import MAX_EVENT_CHARS, Transcript, chunks, lines
 
 
+class InvalidPayload(ValueError):
+    """A fenced block was found, but its content is not a JSON object (only when `strict`)."""
+
+
 def _string_leaves(value):
     if isinstance(value, str):
         yield value
@@ -25,6 +29,7 @@ class _Fence:
         self.active = False
         self.result = None
         self.oversized = False
+        self.invalid = False
 
     def feed(self, text):
         self.pending += text
@@ -51,15 +56,18 @@ class _Fence:
             try:
                 parsed = json.loads(payload)
             except (ValueError, TypeError, RecursionError):
-                continue
+                parsed = None
             if isinstance(parsed, dict):
                 self.result = parsed
+            else:
+                self.invalid = True
 
 
-def scan_sentinel_json(output, label: str, nonce: str) -> dict | None:
+def scan_sentinel_json(output, label: str, nonce: str, *, strict: bool = False) -> dict | None:
     """Keep the last valid decoded payload, with raw text as the final fallback.
 
     Payloads and JSON events over 1 MiB fail closed; the full transcript remains on disk.
+    With `strict`, a fenced block that never decoded to an object raises `InvalidPayload`.
     """
     decoded = _Fence(label, nonce)
     for line in lines(output):
@@ -79,11 +87,17 @@ def scan_sentinel_json(output, label: str, nonce: str) -> dict | None:
             "franky: sentinel payload exceeds 1 MiB; refusing truncated result", RuntimeWarning
         )
         return None
-    return raw.result if raw.result is not None else decoded.result
+    result = raw.result if raw.result is not None else decoded.result
+    if result is None and strict and (raw.invalid or decoded.invalid):
+        raise InvalidPayload
+    return result
 
 
-def scan_codex_review(output: str | Transcript, nonce: str) -> dict | None:
-    """Read the last model message of a completed Codex turn without scanning tool output."""
+def scan_codex_review(output: str | Transcript, nonce: str, *, strict: bool = False) -> dict | None:
+    """Read the last model message of a completed Codex turn without scanning tool output.
+
+    With `strict`, a fenced final message that is not a JSON object raises `InvalidPayload`.
+    """
     begin, end = f"FRANKY_REVIEW_{nonce}_BEGIN", f"FRANKY_REVIEW_{nonce}_END"
     message = None
     completed = False
@@ -123,5 +137,9 @@ def scan_codex_review(output: str | Transcript, nonce: str) -> dict | None:
     try:
         result = json.loads(message[len(begin) : -len(end)])
     except (ValueError, RecursionError):
-        return None
-    return result if isinstance(result, dict) else None
+        result = None
+    if isinstance(result, dict):
+        return result
+    if strict:
+        raise InvalidPayload
+    return None

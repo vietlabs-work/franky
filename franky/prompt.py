@@ -756,6 +756,10 @@ def build_skill_review_prompt(
         f"{policy.max_comment_chars} characters each. {update}"
         '"resolve" lists review thread node ids of your own threads whose findings are fixed '
         'in the new ledger; "replies" answers human input on your own threads.\n'
+        "- Write the payload JSON to a file first, then validate and compact it with "
+        "`python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), "
+        'ensure_ascii=False, separators=(",", ":")))\' <file>`. If it fails, fix the file and '
+        "run it again. Put exactly the line it prints between the sentinels.\n"
         f"- Output ONLY the sentinel block as the FINAL content of your response; add no text "
         f"after `{end}`.\n"
     )
