@@ -93,7 +93,7 @@ RUN set -eux; \
 # ---- stage 4: shared runtime ----------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime-base
 
-# Toolchain: git + gh (GitHub CLI via its apt keyring) + python3 + ripgrep + build deps, PLUS the
+# Toolchain: git + gh (GitHub CLI via its apt keyring) + python3 + ripgrep + jq + build deps, PLUS the
 # rootless-Docker runtime deps that are NOT in the static tarballs: uidmap (newuidmap/newgidmap
 # for the subordinate uid/gid map), slirp4netns (rootless network backend), fuse-overlayfs
 # (rootless storage fallback), iptables + iproute2 (nested container networking).
@@ -106,6 +106,7 @@ RUN apt-get update \
         gnupg \
         python3 \
         ripgrep \
+        jq \
         build-essential \
         uidmap \
         libcap2-bin \
