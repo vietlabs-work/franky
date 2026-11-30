@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.11] - 2026-11-30
+
 - Fixed: `review-pr --skill` now gets the linked JIRA ticket text that the host fetches, fenced as untrusted data, like a normal review. The skill is told to read tickets from that block, because the container has no Jira CLI. The image now also ships `jq`. See [docs/review.md](docs/review.md#skill-mode).
 - Fixed: a skill review whose sentinel block holds broken JSON now fails with its own code, `skill_payload_json`, instead of `skill_payload_missing`. The skill prompt also asks the agent to validate and compact the payload with `python3` before it prints the block. See [docs/review.md](docs/review.md#skill-mode).
 
