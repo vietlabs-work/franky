@@ -145,7 +145,9 @@ The host refuses the whole payload and posts nothing on any miss. The result is 
 
 | Code | Refused because |
 |------|-----------------|
-| `skill_payload_missing`, `skill_payload_shape` | No sentinel, or a wrong type, decision, comment shape or id. A comment `path` must be a repo-relative name (letters, digits and `._@+=~,/-`, no leading `/`, no `..` segment) that redaction leaves unchanged. |
+| `skill_payload_missing` | No sentinel. |
+| `skill_payload_json` | A sentinel block whose content is not a valid JSON object. |
+| `skill_payload_shape` | A wrong type, decision, comment shape or id. A comment `path` must be a repo-relative name (letters, digits and `._@+=~,/-`, no leading `/`, no `..` segment) that redaction leaves unchanged. |
 | `skill_ledger_schema`, `skill_ledger_sha`, `skill_ledger_round`, `skill_ledger_findings` | `schema` is not `ledger_schema`, `reviewed_sha` is not the pinned head, `round` is not an int of 1 or more, or `findings` is not a list of objects with unique ids, a valid `loc` and a known status. |
 | `skill_ledger_state` | `state` is not `clean` or `findings`, or disagrees with the findings (clean means zero open findings, findings means at least one). |
 | `skill_body_block` | The body contains a conflicting, duplicate or malformed ledger block, the ledger contains a known secret, or the final body fails to round-trip exactly one marked ledger. |

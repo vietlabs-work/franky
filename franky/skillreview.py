@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from html import escape, unescape
 
 from .config import redact
-from .sentinel import scan_codex_review, scan_sentinel_json
+from .sentinel import InvalidPayload, scan_codex_review, scan_sentinel_json
 from .transcript import Transcript
 
 REVIEW_DECISIONS = frozenset({"first-pass", "delta", "second-opinion"})
@@ -360,9 +360,13 @@ class SkillPayload:
 
 
 def parse_skill_payload(output: str | Transcript, nonce: str, *, engine: str) -> dict | None:
-    if engine == "codex":
-        return scan_codex_review(output, nonce)
-    return scan_sentinel_json(output, "REVIEW", nonce)
+    """None when no sentinel block is present; `skill_payload_json` when one holds bad JSON."""
+    try:
+        if engine == "codex":
+            return scan_codex_review(output, nonce, strict=True)
+        return scan_sentinel_json(output, "REVIEW", nonce, strict=True)
+    except InvalidPayload:
+        raise SkillError("skill_payload_json") from None
 
 
 def neutralize(text: str) -> str:

@@ -2013,3 +2013,64 @@ def test_an_unknown_plugin_version_leaves_no_dangling_separator(monkeypatch, tmp
     res, data = run(tmp_path)
     (posted,) = posts(calls)
     assert posted["body"].endswith("\n\n<sub>G · deep-review</sub>")
+
+
+def _payload_code(output, engine):
+    with pytest.raises(SkillError) as exc:
+        build(skillreview.parse_skill_payload(output, NONCE, engine=engine))
+    return exc.value.code
+
+
+def _fenced(body):
+    return f"FRANKY_REVIEW_{NONCE}_BEGIN{body}FRANKY_REVIEW_{NONCE}_END"
+
+
+# The real failure: claims nested under ledger.coverage and one closing brace dropped.
+UNCLOSED = json.dumps(review_payload())[:-1]
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (_fenced(UNCLOSED), "skill_payload_json"),
+        (_fenced("[1, 2]"), "skill_payload_json"),
+        ("No result", "skill_payload_missing"),
+    ],
+)
+def test_codex_bad_block_json_has_its_own_code(message, expected):
+    output = "\n".join((codex_event("agent_message", text=message), '{"type":"turn.completed"}'))
+    assert _payload_code(output, "codex") == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (_fenced(UNCLOSED), "skill_payload_json"),
+        ("No result", "skill_payload_missing"),
+    ],
+)
+def test_claude_bad_block_json_has_its_own_code(text, expected):
+    output = json.dumps({"type": "assistant", "message": {"content": [{"text": text}]}})
+    assert _payload_code(output, "claude") == expected
+    assert _payload_code(text, "pi") == expected
+
+
+def test_a_later_valid_block_wins_over_an_earlier_bad_one():
+    text = _fenced(UNCLOSED) + "\n" + _fenced(json.dumps(review_payload()))
+    assert skillreview.parse_skill_payload(text, NONCE, engine="claude") == review_payload()
+
+
+def test_other_sentinel_callers_still_get_none_for_a_bad_block():
+    from franky.sentinel import scan_codex_review, scan_sentinel_json
+
+    assert scan_sentinel_json(_fenced(UNCLOSED), "REVIEW", NONCE) is None
+    output = "\n".join(
+        (codex_event("agent_message", text=_fenced(UNCLOSED)), '{"type":"turn.completed"}')
+    )
+    assert scan_codex_review(output, NONCE) is None
+
+
+def test_skill_prompt_asks_for_a_python3_validated_payload():
+    text = _prompt()
+    assert "python3 -c 'import json,sys;" in text
+    assert "jq" not in text
