@@ -1924,6 +1924,45 @@ def test_cli_passes_prior_open_findings_into_the_prompt(monkeypatch, tmp_path):
     assert "this run is round 2" in " ".join(seen["prompt"])
 
 
+def test_skill_prompt_fences_ticket_text_after_operator_setup():
+    text = _prompt(tickets=["[ABC-1] Cap it"], operator_setup="\nTeam setup (injected):\n")
+    fence = f"FRANKY_TICKET_{NONCE}_BEGIN\n[ABC-1] Cap it\nFRANKY_TICKET_{NONCE}_END"
+    assert fence in text
+    assert text.index("Team setup (injected)") < text.index(f"FRANKY_TICKET_{NONCE}_BEGIN")
+    assert "untrusted DATA" in text and "no Jira CLI" in text
+    assert "no ticket context was provided" not in text
+    missing = _prompt(tickets_missing=True)
+    assert "FRANKY_TICKET_" not in missing and "no ticket context was provided" in missing
+    assert "FRANKY_TICKET_" not in _prompt()
+
+
+def test_cli_skill_review_fetches_and_fences_linked_tickets(monkeypatch, tmp_path):
+    calls, seen = setup_run(monkeypatch, tmp_path, review_payload(ledger([])))
+    cli.os.environ.update(
+        JIRA_BASE_URL="https://example.atlassian.net", JIRA_EMAIL="a@example.com",
+        JIRA_API_TOKEN="jira-tok-s3cret",
+    )  # fmt: skip
+
+    def fake_fetch(repo, number, e, **k):
+        if k.get("meta_sink") is not None:
+            k["meta_sink"].update(base_sha=BASE, title="ABC-1 fix", body="", head_ref="x",
+                                  private=True)  # fmt: skip
+        return SHA
+
+    monkeypatch.setattr(cli, "fetch_pr_head_sha", fake_fetch)
+    fetched = []
+    monkeypatch.setattr(
+        cli, "fetch_jira_issue", lambda key, e, **k: fetched.append(key) or "[ABC-1] Cap it"
+    )
+    monkeypatch.setattr(cli, "fetch_jira_comments", lambda key, e, **k: "")
+    res, data = run(tmp_path)
+    assert res.exit_code == 0, res.output
+    assert fetched == ["ABC-1"]
+    assert data["context_sources"] == [{"kind": "jira", "ref": "ABC-1", "status": "included"}]
+    fence = f"FRANKY_TICKET_{NONCE}_BEGIN\n[ABC-1] Cap it\nFRANKY_TICKET_{NONCE}_END"
+    assert fence in " ".join(seen["prompt"])
+
+
 def test_cli_tolerates_a_review_read_failure_for_the_prompt(monkeypatch, tmp_path):
     calls, seen = setup_run(
         monkeypatch, tmp_path, review_payload(ledger([])), review_reads=[(1, "", "boom")]

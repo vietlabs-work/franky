@@ -2701,7 +2701,7 @@ def review_pr(
             )
         except ValueError as exc:  # too long once the placeholders are filled in
             raise ConfigError(str(exc)) from exc
-        if not frozen and skill is None:
+        if not frozen:
             # After the profile bundle: MCP env values are in `secrets` before ticket text is
             # redacted. Frozen (eval) mode never fetches tickets.
             tickets, context_sources = _review_ticket_context(pr_meta, os.environ, secrets)
@@ -2770,6 +2770,8 @@ def review_pr(
                 operator_setup=review_setup,
                 prior_open=prior_open,
                 prior_round=prior_round,
+                tickets=tickets,
+                tickets_missing=tickets_missing,
             )
         else:
             prompt = build_review_pr_prompt(
