@@ -732,8 +732,8 @@ def build_skill_review_prompt(
     if pending_resolve:
         pending = (
             "- Host note (trusted): these threads of yours are open, but their findings are "
-            f"already cleared: {', '.join(f'`{t}`' for t in pending_resolve)}. Put each id in "
-            '"resolve". This round must post a review or a ledger update (never a terminal '
+            f"already cleared: {', '.join(f'`{t}`' for t in pending_resolve)}. The host resolves "
+            'them after your write; list them in "resolve" too. This round must post a review or a ledger update (never a terminal '
             "`done`, never `review: null` with `ledger_update: null`), because the host resolves "
             "threads only after a write in the same run.\n"
         )

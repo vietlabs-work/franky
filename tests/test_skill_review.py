@@ -568,6 +568,7 @@ def setup_run(
     review_reads=None,
     bases=None,
     codex_output=None,
+    mutate=None,
 ):
     """A hermetic skill review: env, images, team profile, container output and `gh` all faked.
 
@@ -658,6 +659,8 @@ def setup_run(
             }
             return 0, json.dumps(data), ""
         calls.append(list(args))
+        if path == "graphql" and mutate is not None:
+            return mutate
         calls.inputs.append(k.get("input"))
         if "PUT" in args:
             return put or (0, json.dumps({"html_url": f"{PR_URL}#pullrequestreview-9"}), "")
@@ -2310,3 +2313,85 @@ def test_malformed_prior_history_after_the_write_resolves_nothing(monkeypatch, t
     calls, res, data = resolve_case(monkeypatch, tmp_path)
     assert res.exit_code == 0 and data["threads_resolved"] == 0
     assert data["skill_notes"] == ["ledger_unreadable:1", "resolve_not_cleared:1"]
+
+
+def _pending_case(monkeypatch, tmp_path, payload, last=None, mutate=None, extra=()):
+    r1 = ledger([bfinding("a", "app.py:10", 100)], round=1)
+    r2 = ledger([finding("a", "app.py:12", "fixed")], round=2)
+    reviews = [review_row(1, r1), review_row(2, r2, at="2026-10-02T00:00:00Z")]
+    threads = [node("T1", "app.py", cid=100, line=30, last=last)]
+    calls, seen = setup_run(
+        monkeypatch, tmp_path, payload, reviews=reviews, threads=threads, mutate=mutate
+    )
+    res, data = run(tmp_path, "--thread", "--resolve-fixed", *extra)
+    resolves = [c for c in calls if c[:2] == ["api", "graphql"]]
+    return resolves, data, " ".join(seen["prompt"])
+
+
+def test_the_host_resolves_a_pending_thread_the_payload_left_out(monkeypatch, tmp_path):
+    payload = review_payload(ledger([], round=3), resolve=[])
+    resolves, data, _ = _pending_case(monkeypatch, tmp_path, payload)
+    assert data["status"] == "review_published"
+    assert len(resolves) == 1 and "id=T1" in resolves[0]
+    assert data["threads_resolved"] == 1 and "skill_notes" not in data
+    listed = review_payload(ledger([], round=3), resolve=["T1", "T1"])
+    resolves, data, _ = _pending_case(monkeypatch, tmp_path, listed)
+    assert len(resolves) == 1 and data["threads_resolved"] == 1  # never resolved twice
+
+
+def test_a_person_commenting_last_makes_a_thread_not_pending(monkeypatch, tmp_path):
+    human = {"databaseId": 101, "author": {"login": "dev", "__typename": "User"}}
+    done = {"kind": "terminal", "decision": "done", "reason": "nothing new"}
+    resolves, data, text = _pending_case(monkeypatch, tmp_path, done, last=human)
+    assert data["status"] == "review_complete" and not resolves
+    assert "already cleared" not in text
+    # The agent may still list it: the normal gate applies, and the host adds nothing else.
+    listed = review_payload(ledger([], round=3), resolve=["T1"])
+    resolves, data, _ = _pending_case(monkeypatch, tmp_path, listed, last=human)
+    assert len(resolves) == 1 and data["threads_resolved"] == 1
+    other_bot = {"databaseId": 102, "author": {"login": "author-agent", "__typename": "Bot"}}
+    resolves, data, _ = _pending_case(monkeypatch, tmp_path, done, last=other_bot)
+    assert data["status"] == "skill_payload_invalid"  # a bot last still counts as pending
+
+
+def test_a_failed_resolve_stays_pending_and_is_retried_next_round(monkeypatch, tmp_path):
+    payload = review_payload(ledger([], round=3), resolve=[])
+    resolves, data, _ = _pending_case(monkeypatch, tmp_path, payload, mutate=(1, "", "boom"))
+    assert len(resolves) == 1 and data["threads_resolved"] == 0
+    done = {"kind": "terminal", "decision": "done", "reason": "nothing new"}
+    _r, data, text = _pending_case(monkeypatch, tmp_path, done)  # still open: still owed
+    assert data["status"] == "skill_payload_invalid" and "`T1`" in text
+    resolves, data, _ = _pending_case(monkeypatch, tmp_path, payload)
+    assert len(resolves) == 1 and data["threads_resolved"] == 1
+
+
+def test_pending_needs_a_binding_and_no_person_last():
+    pol = policy()
+    priors = [ledger([finding("a", "a.py:1")])]
+    new = ledger([finding("a", "a.py:1", "fixed")])
+    fallback = [node("T1", "a.py", cid=100, line=1)]
+    assert resolvable(fallback, priors, new) == {"T1"}
+    assert skillreview.pending_resolves(fallback, priors, pol, new) == []
+    bound = [ledger([bfinding("a", "a.py:1", 100, "fixed")])]
+    malformed = {**node("T1", cid=100), "last": {"nodes": [{"databaseId": 5, "author": None}]}}
+    assert skillreview.pending_resolves([malformed], bound, pol) == []
+
+
+def test_a_pending_quiet_round_posts_a_new_review_instead_of_the_put(monkeypatch, tmp_path):
+    upd = {"review_id": 2, "body": "Quiet."}
+    payload = review_payload(ledger([], round=3), review=None, ledger_update=upd)
+    resolves, data, _ = _pending_case(monkeypatch, tmp_path, payload, mutate=(1, "", "boom"))
+    assert data["review_id"] == 555 and data["threads_resolved"] == 0  # round 2 kept intact
+
+
+def test_the_host_resolves_a_finding_cleared_in_this_round_without_a_listed_id(
+    monkeypatch, tmp_path
+):
+    prior = ledger([bfinding("a", "a.py:1", 100)])
+    payload = review_payload(ledger([finding("a", "a.py:4", "fixed")]), resolve=[])
+    calls, _ = setup_run(
+        monkeypatch, tmp_path, payload, reviews=[review_row(1, prior)],
+        threads=[node("T1", "a.py", cid=100, line=1)],
+    )  # fmt: skip
+    res, data = run(tmp_path, "--thread", "--resolve-fixed")
+    assert data["threads_resolved"] == 1 and "skill_notes" not in data

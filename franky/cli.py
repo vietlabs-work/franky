@@ -1495,7 +1495,8 @@ def _finish_skill_review(
 
     `pending_resolve`: own threads bound to an already-cleared finding wait for a resolve, so a
     round that writes nothing (terminal `done`, or no review and no ledger update) is refused
-    with `skill_pending_resolve`: resolve writes need a review write in the same run."""
+    with `skill_pending_resolve`: resolve writes need a review write in the same run. After the
+    write the host resolves every pending thread itself (`skillreview.pending_resolves`)."""
     try:
         payload = skillreview.build_payload(
             skillreview.parse_skill_payload(output, nonce, engine=engine),
@@ -1566,6 +1567,7 @@ def _finish_skill_review(
     r = _publish_skill_review(
         repo, pr_number, pr_url, pinned_sha, payload, policy, secrets, footer,
         resolve=resolve, reply=reply, allow_approve=allow_approve, base_sha=base_sha,
+        pending=pending_resolve,
     )  # fmt: skip
     return done(
         r["status"], r["reason"], r["exit_code"], r["review_url"], r["review_id"], r["event"],
@@ -1662,6 +1664,7 @@ def _publish_skill_review(
     reply: bool,
     allow_approve: bool = False,
     base_sha: str | None = None,
+    pending: bool = False,
 ) -> dict:
     """Post a validated skill payload through the host wrapper shapes; returns result fields.
 
@@ -1735,13 +1738,15 @@ def _publish_skill_review(
     if stale():
         return stale_result
 
-    want_resolve = bool(resolve and payload.resolve)
+    writes = payload.kind == "review" and (payload.body is not None or payload.update is not None)
+    # After any review write the host also resolves the pending threads itself (bound, finding
+    # cleared, no person last), even when the payload does not list them.
+    want_resolve = bool(resolve and (payload.resolve or writes))
     want_reply = bool(reply and payload.replies)
     # A clean round with no inline comment may be approved (when nothing on the PR contradicts it).
     clean_round = skillreview.approval_eligible(payload, [], policy)
     # Under --allow-approve a round that cannot approve must not leave a stale bot approval
     # standing, so the reviews are read for every review round that writes.
-    writes = payload.kind == "review" and (payload.body is not None or payload.update is not None)
     check_approval = allow_approve and writes
     # Read before any write, so the prior ledger can never be the review this run posts.
     reviews = None
@@ -1797,7 +1802,11 @@ def _publish_skill_review(
                 EXIT_AGENT,
             )
         # A held review is never edited either: its hold must stay visible on the PR.
-        approved_target = approved_target or skillreview.held(ledgers[-1][1], policy)
+        # While a resolve is pending, a PUT could erase the ledger that holds the cleared
+        # state (and so the retry): the update body goes out as a new review instead.
+        approved_target = (
+            approved_target or skillreview.held(ledgers[-1][1], policy) or (resolve and pending)
+        )
     if eligible:
         signoff = _skill_signoff(gh, repo, pr_number, pinned_sha, base_sha)
         if stale():
@@ -1968,23 +1977,28 @@ def _publish_skill_review(
         try:
             ok_ids = skillreview.resolvable_threads(own, priors, payload.ledger, policy)
             bindings = skillreview.thread_bindings(priors)
+            host_ids = skillreview.pending_resolves(own, priors, policy, payload.ledger)
         except (TypeError, AttributeError, KeyError, ValueError):
-            note(
-                "ledger_unreadable"
-            )  # malformed history after the write: resolve and reply nothing
-            ok_ids, bindings = set(), {}
+            # Malformed history after the write: resolve and reply nothing.
+            note("ledger_unreadable")
+            ok_ids, bindings, host_ids = set(), {}, []
         by_id = {n["id"]: n for n in own if isinstance(n.get("id"), str)}
         writes: list[tuple[str, list[str]]] = []
         if want_resolve:
+            queued: list[str] = []
             for tid in payload.resolve or []:
                 node = by_id.get(tid)
                 if node is None:
                     note("resolve_not_ours")
                 elif tid not in ok_ids:
                     note("resolve_not_cleared")
-                else:
-                    argv = ["api", "graphql", "-f", f"query={RESOLVE_MUTATION}", "-F", f"id={tid}"]
-                    writes.append(("resolve", argv))
+                elif tid not in queued:
+                    queued.append(tid)
+            # Pending threads the payload left out: the host resolves them itself.
+            queued += [tid for tid in host_ids if tid not in queued]
+            for tid in queued:
+                argv = ["api", "graphql", "-f", f"query={RESOLVE_MUTATION}", "-F", f"id={tid}"]
+                writes.append(("resolve", argv))
         if want_reply:
             due = {}
             for n in own:
@@ -2782,7 +2796,7 @@ def review_pr(
                     )
                     pending_resolve = skillreview.pending_resolves(
                         nodes or [], prior_leds, skill_policy
-                    )
+                    )[: skillreview.MAX_PENDING_RESOLVE]
             except (TypeError, AttributeError, KeyError, ValueError):
                 prior_open, prior_round = [], None  # malformed history: prompt as before
             prompt = build_skill_review_prompt(

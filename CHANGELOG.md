@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Fixed: `review-pr --skill` with `--resolve-fixed` now matches a bot thread to its finding by the finding's `comment_url` in an earlier ledger, so a fixed finding's thread is resolved when its line moved or its comment sits on another file, and a missed resolve is retried in a later round. A round that writes nothing while such a thread waits is refused with `skill_pending_resolve`. With `--reply-prior`, a still-open finding's thread now gets a reply after another bot, such as the PR author's agent, posted last. See [docs/review.md](docs/review.md#what-the-host-posts).
+- Fixed: `review-pr --skill` with `--resolve-fixed` now matches a bot thread to its finding by the finding's `comment_url` in an earlier ledger, so a fixed finding's thread is resolved when its line moved or its comment sits on another file, and a missed resolve is retried in a later round. The host resolves such a pending thread itself after the review write, even when the skill leaves it out, and a round that writes nothing while one waits is refused with `skill_pending_resolve`. A thread a person commented on last is not pending. With `--reply-prior`, a still-open finding's thread now gets a reply after another bot, such as the PR author's agent, posted last. See [docs/review.md](docs/review.md#what-the-host-posts).
 
 ## [0.4.11] - 2026-11-30
 

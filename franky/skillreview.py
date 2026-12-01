@@ -828,11 +828,36 @@ def resolvable_threads(
     return out
 
 
-def pending_resolves(nodes: list, priors: list[dict], policy: SkillPolicy) -> list[str]:
-    """The bot's own open threads bound to a finding already cleared in a prior ledger: a round
-    must write so the host can resolve them. Safe ids only, capped (they go into the prompt)."""
-    ids = resolvable_threads(nodes, priors, None, policy)
-    return sorted(i for i in ids if _THREAD_ID_RE.match(i))[:MAX_PENDING_RESOLVE]
+def _last_by_person(node: dict) -> bool:
+    """The thread's last comment is by a non-Bot author (a person is discussing it). Anything
+    malformed counts as a person, so the host never forces or adds that resolve."""
+    last = node.get("last")
+    nodes = last.get("nodes") if isinstance(last, dict) else None
+    tail = nodes[0] if isinstance(nodes, list) and len(nodes) == 1 else None
+    author = tail.get("author") if isinstance(tail, dict) else None
+    return not (isinstance(author, dict) and author.get("__typename") == "Bot")
+
+
+def pending_resolves(
+    nodes: list, priors: list[dict], policy: SkillPolicy, new: dict | None = None
+) -> list[str]:
+    """The bot's own open BOUND threads whose finding's latest state (`new` included) is cleared
+    and whose last comment is not by a person. The host resolves them itself after a write, and
+    while any exists before a run, the round must write. Line-fallback threads are never pending.
+    Safe ids only, sorted."""
+    bindings = thread_bindings(priors)
+    ids = resolvable_threads(nodes, priors, new, policy)
+    return sorted(
+        {
+            n["id"]
+            for n in nodes
+            if isinstance(n, dict)
+            and n.get("id") in ids
+            and _first_comment_id(n) in bindings
+            and not _last_by_person(n)
+            and _THREAD_ID_RE.match(n["id"])
+        }
+    )
 
 
 def _ours(author: object, policy: SkillPolicy) -> bool:
