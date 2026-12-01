@@ -733,9 +733,10 @@ def build_skill_review_prompt(
         pending = (
             "- Host note (trusted): these threads of yours are open, but their findings are "
             f"already cleared: {', '.join(f'`{t}`' for t in pending_resolve)}. The host resolves "
-            'them after your write; list them in "resolve" too. This round must post a review or a ledger update (never a terminal '
-            "`done`, never `review: null` with `ledger_update: null`), because the host resolves "
-            "threads only after a write in the same run.\n"
+            'them after your write; list them in "resolve" too. Unless the skill ends with a '
+            "terminal decision, post a review or a ledger update (never `review: null` with "
+            "`ledger_update: null`), because the host resolves threads only after a write in "
+            "the same run.\n"
         )
     jira_line = (
         "- This container has no Jira CLI. Where the skill reads a ticket, use the FRANKY_TICKET "

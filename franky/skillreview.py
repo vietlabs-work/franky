@@ -742,11 +742,11 @@ _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_=-]{1,100}$")
 MAX_PENDING_RESOLVE = 20
 
 
-def _binding_pairs(priors: list[dict]) -> set[tuple[int, str]]:
+def _binding_pairs(ledgers: list[dict]) -> set[tuple[int, str]]:
     """(comment databaseId, finding id) from the `discussion_r<id>` of each finding's
-    `comment_url`, over the bot's PRIOR ledgers only. The new ledger never binds (no forgery)."""
+    `comment_url`. Callers pass the bot's PRIOR ledgers only: the new ledger never binds."""
     pairs = set()
-    for led in priors:
+    for led in ledgers:
         findings = led.get("findings") if isinstance(led, dict) else None
         for f in findings if isinstance(findings, list) else []:
             url = f.get("comment_url") if isinstance(f, dict) else None
@@ -756,10 +756,28 @@ def _binding_pairs(priors: list[dict]) -> set[tuple[int, str]]:
     return pairs
 
 
-def thread_bindings(priors: list[dict]) -> dict[int, str | None]:
-    """Thread first-comment databaseId -> finding id. A comment named by two finding ids, or a
-    finding id that names two comments, is ambiguous: its value is None (bound, but to nothing)."""
-    pairs = _binding_pairs(priors)
+def _split_priors(priors: list[dict]) -> tuple[list[dict], set[str]]:
+    """(ledgers usable for write authorization, tainted finding ids). A ledger that lists one
+    finding id twice is malformed: it is dropped, and every id it lists is tainted, so no thread
+    bound to such a finding is resolved or replied on (dropping the ledger alone could expose an
+    older cleared state that it reopened)."""
+    good: list[dict] = []
+    tainted: set[str] = set()
+    for led in priors:
+        findings = led.get("findings") if isinstance(led, dict) else None
+        ids = [
+            f["id"]
+            for f in (findings if isinstance(findings, list) else [])
+            if isinstance(f, dict) and isinstance(f.get("id"), str)
+        ]
+        if len(ids) != len(set(ids)):
+            tainted.update(ids)
+        else:
+            good.append(led)
+    return good, tainted
+
+
+def _unique(pairs: set[tuple[int, str]]) -> dict[int, str | None]:
     by_c: dict[int, set[str]] = {}
     by_f: dict[str, set[int]] = {}
     for cid, fid in pairs:
@@ -772,6 +790,26 @@ def thread_bindings(priors: list[dict]) -> dict[int, str | None]:
     return out
 
 
+def thread_bindings(priors: list[dict]) -> dict[int, str | None]:
+    """Thread first-comment databaseId -> finding id. A comment named by two finding ids, or a
+    finding id that names two comments, is ambiguous; a comment bound to a tainted finding (see
+    `_split_priors`) or named in a malformed ledger is too. Its value is None: bound, but to
+    nothing, so it never falls back to the line rule either."""
+    good, tainted = _split_priors(priors)
+    out = _unique(_binding_pairs(good))
+    for cid, fid in _binding_pairs(priors):
+        if fid in tainted:
+            out[cid] = None
+    return {cid: (None if fid in tainted else fid) for cid, fid in out.items()}
+
+
+def binding_report(priors: list[dict]) -> tuple[int, int]:
+    """(ambiguous comment bindings, prior ledgers with duplicate finding ids), for notes."""
+    good, _tainted = _split_priors(priors)
+    ambiguous = sum(v is None for v in _unique(_binding_pairs(good)).values())
+    return ambiguous, len(priors) - len(good)
+
+
 def _first_comment_id(node: dict) -> int | None:
     comments = node.get("comments")
     nodes = comments.get("nodes") if isinstance(comments, dict) else None
@@ -782,9 +820,9 @@ def _first_comment_id(node: dict) -> int | None:
 
 def latest_findings(priors: list[dict], new: dict | None) -> dict[str, dict]:
     """Finding id -> its latest-known finding: the new ledger if it lists it, else the newest
-    prior ledger that lists it."""
+    prior ledger that lists it. Malformed (duplicate-id) prior ledgers are skipped."""
     latest: dict[str, dict] = {}
-    for led in [*priors, new or {}]:
+    for led in [*_split_priors(priors)[0], new or {}]:
         findings = led.get("findings") if isinstance(led, dict) else None
         for f in findings if isinstance(findings, list) else []:
             if isinstance(f, dict) and isinstance(f.get("id"), str):
@@ -799,25 +837,35 @@ def resolvable_threads(
 
     A bound thread (its first comment is the `comment_url` of exactly one prior finding, and that
     finding names no other comment) resolves when that finding's latest state is cleared; this
-    retries across rounds. A thread with no binding falls back to `cleared_locs` (newest prior
-    ledger against the new one), counting only findings that have no binding: its anchor must be
-    the loc of exactly one open prior finding, unbound, now cleared."""
+    retries across rounds. A thread with no binding falls back to `cleared_locs` (newest usable
+    prior ledger against the new one), counting only findings that have no binding: its anchor
+    must be the loc of exactly one open prior finding, unbound, now cleared. Either way a thread
+    stays open when an open new-ledger finding names it by `comment_url`, or when an open
+    new-ledger finding with no binding of its own sits on the thread's anchor (the same issue
+    raised again under a new id)."""
+    good, tainted = _split_priors(priors)
     bindings = thread_bindings(priors)
-    bound = {fid for _cid, fid in _binding_pairs(priors)}
+    bound = {fid for _cid, fid in _binding_pairs(priors)} | tainted
     latest = latest_findings(priors, new)
+    new_open = [
+        f
+        for f in ((new or {}).get("findings") or [])
+        if isinstance(f, dict) and finding_state(f, policy) == "open"
+    ]
     # Fail closed only (never a binding): a thread an open new-ledger finding names stays open.
     named_open = {
         cid
         for cid, fid in _binding_pairs([new or {}])
         if finding_state(latest[fid], policy) == "open"
     }
-    fallback = cleared_locs(priors[-1] if priors else None, new or {}, policy, exclude=bound)
+    open_locs = {_loc(f) for f in new_open if f.get("id") not in bound} - {None}
+    fallback = cleared_locs(good[-1] if good else None, new or {}, policy, exclude=bound)
     out = set()
     for n in nodes:
         if not own_thread(n, policy) or not isinstance(n.get("id"), str):
             continue
         cid = _first_comment_id(n)
-        if cid is None or cid in named_open:
+        if cid is None or cid in named_open or thread_anchor(n) in open_locs:
             continue
         if cid in bindings:
             fid = bindings[cid]
@@ -826,6 +874,30 @@ def resolvable_threads(
         elif thread_anchor(n) in fallback:
             out.add(n["id"])
     return out
+
+
+def update_needs_new_review(
+    target: dict | None, new: dict | None, priors: list[dict], policy: SkillPolicy
+) -> bool:
+    """A ledger PUT replaces the target review's ledger. It must not erase a binding: post a new
+    review instead when the new ledger drops any `comment_url` the target lists, or when this
+    round clears a bound finding (its resolve may still fail and need the history)."""
+
+    def urls(led: dict | None) -> set[str]:
+        findings = led.get("findings") if isinstance(led, dict) else None
+        return {
+            f["comment_url"]
+            for f in (findings if isinstance(findings, list) else [])
+            if isinstance(f, dict) and isinstance(f.get("comment_url"), str)
+        }
+
+    if urls(target) - urls(new):
+        return True
+    bound = {fid for fid in thread_bindings(priors).values() if fid is not None}
+    return any(
+        isinstance(f, dict) and f.get("id") in bound and finding_state(f, policy) == "cleared"
+        for f in ((new or {}).get("findings") or [])
+    )
 
 
 def _last_by_person(node: dict) -> bool:

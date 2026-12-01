@@ -1488,15 +1488,17 @@ def _finish_skill_review(
     base_sha: str | None = None,
     footer: str = "",
     pending_resolve: bool = False,
+    force_write: bool = False,
 ):
     """Validate a skill run's payload and post it. Returns (status, reason, exit code, review
     url, review id, event, threads resolved, threads replied, ledger, notes, review text,
     sign-off, payload_ok).
 
-    `pending_resolve`: own threads bound to an already-cleared finding wait for a resolve, so a
-    round that writes nothing (terminal `done`, or no review and no ledger update) is refused
-    with `skill_pending_resolve`: resolve writes need a review write in the same run. After the
-    write the host resolves every pending thread itself (`skillreview.pending_resolves`)."""
+    `pending_resolve`: own threads bound to an already-cleared finding wait for a resolve; after
+    any review write the host resolves each one itself (`skillreview.pending_resolves`). A
+    terminal round is never refused for them (note `pending_resolve_skipped`). `force_write`
+    (pending, and no bot ledger is at this head yet) refuses a review round that writes nothing
+    with `skill_pending_resolve`, so the write is forced at most once per head."""
     try:
         payload = skillreview.build_payload(
             skillreview.parse_skill_payload(output, nonce, engine=engine),
@@ -1516,7 +1518,7 @@ def _finish_skill_review(
         if payload.kind == "terminal"
         else not (payload.body is not None or payload.update is not None)
     )
-    if pending_resolve and quiet:
+    if force_write and quiet and payload.kind == "review":
         reason = "skill review payload refused (skill_pending_resolve)"
         return ("skill_payload_invalid", reason, EXIT_AGENT, *([None] * 10), False)
 
@@ -1541,6 +1543,8 @@ def _finish_skill_review(
             "review_complete",
             f"skill round ended without a review ({payload.decision})",
             EXIT_SUCCESS,
+            # A terminal round is never refused: pending resolves wait for a later write.
+            notes=["pending_resolve_skipped:1"] if pending_resolve else None,
             link=f"{pr_url}#pullrequestreview-{prior}" if prior else None,
         )
     if no_publish:
@@ -1804,8 +1808,13 @@ def _publish_skill_review(
         # A held review is never edited either: its hold must stay visible on the PR.
         # While a resolve is pending, a PUT could erase the ledger that holds the cleared
         # state (and so the retry): the update body goes out as a new review instead.
+        # So does an update that would drop a `comment_url` the target lists, or that clears a
+        # bound finding: the binding must survive a failed resolve.
         approved_target = (
-            approved_target or skillreview.held(ledgers[-1][1], policy) or (resolve and pending)
+            approved_target
+            or skillreview.held(ledgers[-1][1], policy)
+            or (resolve and pending)
+            or skillreview.update_needs_new_review(ledgers[-1][1], payload.ledger, priors, policy)
         )
     if eligible:
         signoff = _skill_signoff(gh, repo, pr_number, pinned_sha, base_sha)
@@ -1975,6 +1984,10 @@ def _publish_skill_review(
             nodes = []
         own = [n for n in nodes if skillreview.own_thread(n, policy)]
         try:
+            ambiguous, malformed = skillreview.binding_report(priors)
+            for code, n in (("binding_ambiguous", ambiguous), ("ledger_duplicate_ids", malformed)):
+                if n:
+                    notes[code] = notes.get(code, 0) + n
             ok_ids = skillreview.resolvable_threads(own, priors, payload.ledger, policy)
             bindings = skillreview.thread_bindings(priors)
             host_ids = skillreview.pending_resolves(own, priors, policy, payload.ledger)
@@ -2777,6 +2790,7 @@ def review_pr(
                 now=now,
             )
         pending_resolve: list[str] = []
+        force_write = False
         if skill_policy is not None:
             # The skill must know its own earlier open findings and round: a read failure just
             # leaves the prompt as before.
@@ -2797,6 +2811,12 @@ def review_pr(
                     pending_resolve = skillreview.pending_resolves(
                         nodes or [], prior_leds, skill_policy
                     )[: skillreview.MAX_PENDING_RESOLVE]
+                    # Force a write at most once per head: a resolve that always fails (a
+                    # refusing wrapper, a token or login problem) must not block every round.
+                    force_write = bool(pending_resolve) and not any(
+                        str(led.get("reviewed_sha") or "").lower() == pinned_sha.lower()
+                        for led in prior_leds
+                    )
             except (TypeError, AttributeError, KeyError, ValueError):
                 prior_open, prior_round = [], None  # malformed history: prompt as before
             prompt = build_skill_review_prompt(
@@ -2811,7 +2831,7 @@ def review_pr(
                 operator_setup=review_setup,
                 prior_open=prior_open,
                 prior_round=prior_round,
-                pending_resolve=pending_resolve,
+                pending_resolve=pending_resolve if force_write else None,
                 tickets=tickets,
                 tickets_missing=tickets_missing,
             )
@@ -2925,6 +2945,7 @@ def review_pr(
                 base_sha=pr_meta.get("base_sha"),
                 footer=footer,
                 pending_resolve=bool(pending_resolve),
+                force_write=force_write,
             )
             if skill_ok:
                 # A minimal shape so a threaded run still commits its session; the skill reads
