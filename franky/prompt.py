@@ -680,6 +680,7 @@ def build_skill_review_prompt(
     operator_setup: str = "",
     prior_open: list[tuple[str, str | None]] | None = None,
     prior_round: int | None = None,
+    pending_resolve: list[str] | None = None,
     tickets: list[str] | None = None,
     tickets_missing: bool = False,
 ) -> str:
@@ -691,6 +692,8 @@ def build_skill_review_prompt(
     thread handoff block: the skill reads its own state from the PR (the session still resumes).
     `tickets` / `tickets_missing` work as in `build_review_pr_prompt`: the container has no JIRA
     CLI, so the host-fetched ticket text replaces the skill's own ticket step.
+    `pending_resolve` lists the host-checked ids of own open threads whose finding is already
+    cleared: the round must write so the host can resolve them.
     """
     persona = load_persona()
     begin, end = f"FRANKY_REVIEW_{nonce}_BEGIN", f"FRANKY_REVIEW_{nonce}_END"
@@ -725,6 +728,16 @@ def build_skill_review_prompt(
             "`review: null` with `ledger_update: null`, and never end with a terminal `done` "
             "while a listed finding is open.\n"
         )
+    pending = ""
+    if pending_resolve:
+        pending = (
+            "- Host note (trusted): these threads of yours are open, but their findings are "
+            f"already cleared: {', '.join(f'`{t}`' for t in pending_resolve)}. The host resolves "
+            'them after your write; list them in "resolve" too. Unless the skill ends with a '
+            "terminal decision, post a review or a ledger update (never `review: null` with "
+            "`ledger_update: null`), because the host resolves threads only after a write in "
+            "the same run.\n"
+        )
     jira_line = (
         "- This container has no Jira CLI. Where the skill reads a ticket, use the FRANKY_TICKET "
         "block instead"
@@ -753,7 +766,7 @@ def build_skill_review_prompt(
         "- GitHub writes fail in this container: never post, edit, reply, resolve, approve or "
         "request changes. Where the skill posts or edits something, put the exact payload in the "
         "sentinel below instead. The host validates and posts it, always as a COMMENT.\n"
-        f"{prior}"
+        f"{prior}{pending}"
         f"- Your GitHub login is `{policy.bot_login}` (the `GH_LOGIN` variable is set to it). Use "
         "it instead of `gh api user`.\n"
         "- END your response with EXACTLY ONE machine-readable block and NO text after it (one "
@@ -768,8 +781,13 @@ def build_skill_review_prompt(
         "The host adds it from the structured ledger. "
         f"Limits: body {policy.max_body_chars} characters, {policy.max_comments} comments, "
         f"{policy.max_comment_chars} characters each. {update}"
-        '"resolve" lists review thread node ids of your own threads whose findings are fixed '
-        'in the new ledger; "replies" answers human input on your own threads.\n'
+        '"resolve" may list the node id of any open thread of yours, from any round, whose '
+        'finding is cleared. "replies" holds at most one reply per open thread of yours whose '
+        "finding is still open and whose last comment is not yours (a human or another bot "
+        "posted after you); `comment_id` is the thread's first comment id, and the body starts "
+        f"`Rechecked at {head_sha[:7]}: still open.` followed by one sentence of code evidence. "
+        "Keep each finding's `comment_url` (its thread link) in the ledger: the host matches "
+        "threads to findings by it.\n"
         "- Write the payload JSON to a file first, then validate and compact it with "
         "`python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), "
         'ensure_ascii=False, separators=(",", ":")))\' <file>`. If it fails, fix the file and '
