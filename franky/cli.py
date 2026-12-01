@@ -1487,10 +1487,15 @@ def _finish_skill_review(
     allow_approve: bool = False,
     base_sha: str | None = None,
     footer: str = "",
+    pending_resolve: bool = False,
 ):
     """Validate a skill run's payload and post it. Returns (status, reason, exit code, review
     url, review id, event, threads resolved, threads replied, ledger, notes, review text,
-    sign-off, payload_ok)."""
+    sign-off, payload_ok).
+
+    `pending_resolve`: own threads bound to an already-cleared finding wait for a resolve, so a
+    round that writes nothing (terminal `done`, or no review and no ledger update) is refused
+    with `skill_pending_resolve`: resolve writes need a review write in the same run."""
     try:
         payload = skillreview.build_payload(
             skillreview.parse_skill_payload(output, nonce, engine=engine),
@@ -1504,6 +1509,14 @@ def _finish_skill_review(
         return ("skill_payload_invalid", reason, EXIT_AGENT, *([None] * 10), False)
     except Exception:
         reason = f"skill review payload unreadable - see the redacted log ({log_path})"
+        return ("skill_payload_invalid", reason, EXIT_AGENT, *([None] * 10), False)
+    quiet = (
+        payload.decision == "done"
+        if payload.kind == "terminal"
+        else not (payload.body is not None or payload.update is not None)
+    )
+    if pending_resolve and quiet:
+        reason = "skill review payload refused (skill_pending_resolve)"
         return ("skill_payload_invalid", reason, EXIT_AGENT, *([None] * 10), False)
 
     def done(
@@ -1732,23 +1745,21 @@ def _publish_skill_review(
     check_approval = allow_approve and writes
     # Read before any write, so the prior ledger can never be the review this run posts.
     reviews = None
-    if payload.update or want_resolve or clean_round or check_approval:
+    if payload.update or want_resolve or want_reply or clean_round or check_approval:
         reviews = _read_pr_reviews(repo, pr_number, secrets)
     ledgers = skillreview.bot_ledger_reviews(reviews or [], policy)
-    prior = ledgers[-1][1] if ledgers else None
+    priors = [led for _r, led in ledgers]
     eligible = (
         clean_round
         and reviews is not None
-        and skillreview.approval_eligible(payload, [led for _r, led in ledgers], policy)
+        and skillreview.approval_eligible(payload, priors, policy)
     )
     if (
         allow_approve
         and clean_round
         and reviews is not None
         and not eligible
-        and not skillreview.prior_settled(
-            [led for _r, led in ledgers], payload.ledger or {}, policy
-        )
+        and not skillreview.prior_settled(priors, payload.ledger or {}, policy)
     ):
         note("prior_open")  # an earlier open finding was left open or dropped
     stale_approval = None
@@ -1954,7 +1965,14 @@ def _publish_skill_review(
             note("threads_unreadable")
             nodes = []
         own = [n for n in nodes if skillreview.own_thread(n, policy)]
-        ok_locs = skillreview.cleared_locs(prior, payload.ledger or {}, policy)
+        try:
+            ok_ids = skillreview.resolvable_threads(own, priors, payload.ledger, policy)
+            bindings = skillreview.thread_bindings(priors)
+        except (TypeError, AttributeError, KeyError, ValueError):
+            note(
+                "ledger_unreadable"
+            )  # malformed history after the write: resolve and reply nothing
+            ok_ids, bindings = set(), {}
         by_id = {n["id"]: n for n in own if isinstance(n.get("id"), str)}
         writes: list[tuple[str, list[str]]] = []
         if want_resolve:
@@ -1962,7 +1980,7 @@ def _publish_skill_review(
                 node = by_id.get(tid)
                 if node is None:
                     note("resolve_not_ours")
-                elif skillreview.thread_anchor(node) not in ok_locs:
+                elif tid not in ok_ids:
                     note("resolve_not_cleared")
                 else:
                     argv = ["api", "graphql", "-f", f"query={RESOLVE_MUTATION}", "-F", f"id={tid}"]
@@ -1970,7 +1988,7 @@ def _publish_skill_review(
         if want_reply:
             due = {}
             for n in own:
-                cid = thread_reply_target(n)
+                cid = skillreview.skill_reply_target(n, bindings, payload.ledger or {}, policy)
                 if cid is not None:
                     due[cid] = n
             for r in payload.replies or []:
@@ -2744,6 +2762,7 @@ def review_pr(
                 session_bytes=threads.session_bytes(thread),
                 now=now,
             )
+        pending_resolve: list[str] = []
         if skill_policy is not None:
             # The skill must know its own earlier open findings and round: a read failure just
             # leaves the prompt as before.
@@ -2756,6 +2775,14 @@ def review_pr(
                 ]
                 prior_open = skillreview.open_prior_findings(prior_leds, skill_policy)
                 prior_round = skillreview.prior_round(prior_leds)
+                if resolve_fixed and prior_leds:
+                    # Own threads bound to an already-cleared finding: this round must write.
+                    nodes = _read_review_threads(
+                        _host_gh(canonical_pr_url), repo, pr_number, secrets, SKILL_THREADS_QUERY
+                    )
+                    pending_resolve = skillreview.pending_resolves(
+                        nodes or [], prior_leds, skill_policy
+                    )
             except (TypeError, AttributeError, KeyError, ValueError):
                 prior_open, prior_round = [], None  # malformed history: prompt as before
             prompt = build_skill_review_prompt(
@@ -2770,6 +2797,7 @@ def review_pr(
                 operator_setup=review_setup,
                 prior_open=prior_open,
                 prior_round=prior_round,
+                pending_resolve=pending_resolve,
                 tickets=tickets,
                 tickets_missing=tickets_missing,
             )
@@ -2882,6 +2910,7 @@ def review_pr(
                 allow_approve=allow_approve,
                 base_sha=pr_meta.get("base_sha"),
                 footer=footer,
+                pending_resolve=bool(pending_resolve),
             )
             if skill_ok:
                 # A minimal shape so a threaded run still commits its session; the skill reads
