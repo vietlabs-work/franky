@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.13] - 2026-12-03
+
 - Fixed: a skill review now resolves a fixed thread whose code moved. A thread with no `comment_url` binding matched the prior `loc` only on its current line, which a fix moves away from, so it stayed open on an approved PR. It now matches on its original line too.
 
 ## [0.4.12] - 2026-12-01
