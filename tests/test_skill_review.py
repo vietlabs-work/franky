@@ -436,6 +436,7 @@ def node(
     cid=100,
     last=None,
     line=2,
+    original=None,
 ):
     first = {"databaseId": cid, "author": {"login": login, "__typename": typename}, "body": "x"}
     return {
@@ -443,7 +444,7 @@ def node(
         "isResolved": resolved,
         "path": path,
         "line": line,
-        "originalLine": None,
+        "originalLine": original,
         "comments": {"nodes": [first]},
         "last": {"nodes": [last or first]},
     }
@@ -2449,6 +2450,20 @@ def test_an_open_unbound_finding_on_the_thread_anchor_blocks_its_resolve():
     assert resolvable(node1, priors, reraised) == set()
     elsewhere = ledger([finding("a", "a.py:5", "fixed"), finding("z", "a.py:9")])
     assert resolvable(node1, priors, elsewhere) == {"T1"}
+
+
+def test_an_unbound_thread_whose_line_moved_resolves_on_its_original_line():
+    # The fix moved the code: the live thread's line is 62, the prior loc its original 71.
+    priors = [ledger([finding("a", "a.py:71")])]
+    moved = [node("T1", "a.py", cid=100, line=62, original=71)]
+    fixed = ledger([bfinding("a", "a.py:62", 100, "fixed")])  # the new ledger never binds
+    assert resolvable(moved, priors, fixed) == {"T1"}
+    reraised = ledger([finding("a", "a.py:62", "fixed"), finding("z", "a.py:71")])
+    assert resolvable(moved, priors, reraised) == set()
+    assert resolvable([node("T1", "a.py", cid=100, line=62)], priors, fixed) == set()
+    # Each anchor names a different prior finding: the thread could be either, so it stays.
+    two = [ledger([finding("a", "a.py:62"), finding("b", "a.py:71")])]
+    assert resolvable(moved, two, ledger([finding("b", "a.py:71", "fixed")])) == set()
 
 
 def _update_case(monkeypatch, tmp_path, target, new):
