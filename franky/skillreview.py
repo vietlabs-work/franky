@@ -693,13 +693,15 @@ def own_thread(node: object, policy: SkillPolicy) -> bool:
     return is_bot_author(first.get("author"), policy)
 
 
-def thread_anchor(node: dict) -> tuple[str, int] | None:
-    """(path, line) of a thread, from its line or, once outdated, its original line."""
+def thread_anchors(node: dict) -> set[tuple[str, int]]:
+    """(path, line) anchors of a thread: its current line and its original line. A prior
+    ledger's `loc` names the line the comment was posted on, which the current line leaves
+    once a fix moves the code, so both count."""
     path = node.get("path")
-    line = node.get("line") if type(node.get("line")) is int else node.get("originalLine")
-    if not isinstance(path, str) or type(line) is not int or line < 1:
-        return None
-    return path, line
+    if not isinstance(path, str):
+        return set()
+    lines = (node.get("line"), node.get("originalLine"))
+    return {(path, n) for n in lines if type(n) is int and n >= 1}
 
 
 def ledger_summary(
@@ -859,19 +861,27 @@ def resolvable_threads(
         if finding_state(latest[fid], policy) == "open"
     }
     open_locs = {_loc(f) for f in new_open if f.get("id") not in bound} - {None}
-    fallback = cleared_locs(good[-1] if good else None, new or {}, policy, exclude=bound)
+    prior = good[-1] if good else {}
+    fallback = cleared_locs(prior or None, new or {}, policy, exclude=bound)
+    # A thread's two anchors must name one prior finding between them, else it is ambiguous.
+    prior_open = {
+        _loc(f)
+        for f in prior.get("findings") or []
+        if isinstance(f, dict) and f.get("id") not in bound and finding_state(f, policy) == "open"
+    } - {None}
     out = set()
     for n in nodes:
         if not own_thread(n, policy) or not isinstance(n.get("id"), str):
             continue
         cid = _first_comment_id(n)
-        if cid is None or cid in named_open or thread_anchor(n) in open_locs:
+        anchors = thread_anchors(n)
+        if cid is None or cid in named_open or anchors & open_locs:
             continue
         if cid in bindings:
             fid = bindings[cid]
             if fid is not None and finding_state(latest[fid], policy) == "cleared":
                 out.add(n["id"])
-        elif thread_anchor(n) in fallback:
+        elif len(anchors & prior_open) == 1 and anchors & fallback:
             out.add(n["id"])
     return out
 
