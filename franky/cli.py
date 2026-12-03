@@ -1533,6 +1533,21 @@ def _finish_skill_review(
         )  # fmt: skip
 
     if payload.kind == "terminal":
+        resolved = None
+        thread_notes = None
+        if payload.decision == "done" and resolve and not no_publish:
+            # Nothing new to post, but the bot's own ledger at this head may have cleared
+            # threads it opened: resolve them now instead of waiting for a later write.
+            _liveness(job_id, phase="publish")
+            try:
+                r = _publish_skill_review(
+                    repo, pr_number, pr_url, pinned_sha, payload, policy, secrets, footer,
+                    resolve=resolve, reply=False, pending=pending_resolve,
+                )  # fmt: skip
+            except (FrankyError, DockerError):
+                r = {"status": "threads_failed"}  # a read hiccup never fails a quiet round
+            if r["status"] == "review_complete":
+                resolved, thread_notes = r["resolved"], r["notes"]
         prior = payload.prior_review_id
         if prior:
             # Keep the link only when it names one of the bot's own ledger reviews here.
@@ -1543,8 +1558,11 @@ def _finish_skill_review(
             "review_complete",
             f"skill round ended without a review ({payload.decision})",
             EXIT_SUCCESS,
+            resolved=resolved,
             # A terminal round is never refused: pending resolves wait for a later write.
-            notes=["pending_resolve_skipped:1"] if pending_resolve else None,
+            notes=(thread_notes or [])
+            + (["pending_resolve_skipped:1"] if pending_resolve and not resolved else [])
+            or None,
             link=f"{pr_url}#pullrequestreview-{prior}" if prior else None,
         )
     if no_publish:
@@ -1744,11 +1762,12 @@ def _publish_skill_review(
 
     writes = payload.kind == "review" and (payload.body is not None or payload.update is not None)
     # After any review write the host also resolves the pending threads itself (bound, finding
-    # cleared, no person last), even when the payload does not list them.
-    want_resolve = bool(resolve and (payload.resolve or writes))
+    # cleared, no person last), even when the payload does not list them. A round with nothing to
+    # post does the same on the bot's own ledger at this head (see `head_ledger` below).
+    want_resolve = bool(resolve)
     want_reply = bool(reply and payload.replies)
     # A clean round with no inline comment may be approved (when nothing on the PR contradicts it).
-    clean_round = skillreview.approval_eligible(payload, [], policy)
+    clean_round = payload.kind == "review" and skillreview.approval_eligible(payload, [], policy)
     # Under --allow-approve a round that cannot approve must not leave a stale bot approval
     # standing, so the reviews are read for every review round that writes.
     check_approval = allow_approve and writes
@@ -1972,9 +1991,20 @@ def _publish_skill_review(
 
     resolved = 0 if resolve else None
     replied = 0 if reply else None
+    wrote_now = wrote  # a review write in this run, before the head-ledger proof below
+    if (want_resolve or want_reply) and not wrote and reviews is not None:
+        # Nothing was written this round: the bot's own ledger review at this exact head (read
+        # with the read token, author a REST Bot with the exact login) is the identity proof.
+        head_ledger = any(
+            str(led.get("reviewed_sha") or "").lower() == pinned_sha.lower() for _r, led in ledgers
+        )
+        if head_ledger:
+            wrote = identity_ok = True
+            note("threads_on_head_ledger")
     if want_resolve or want_reply:
         if not wrote:
-            note("resolve_no_ledger")
+            if payload.resolve or want_reply:
+                note("resolve_no_ledger")
         elif not identity_ok:
             note("identity_mismatch")
     if (want_resolve or want_reply) and wrote and identity_ok and not stale():
@@ -1988,9 +2018,15 @@ def _publish_skill_review(
             for code, n in (("binding_ambiguous", ambiguous), ("ledger_duplicate_ids", malformed)):
                 if n:
                     notes[code] = notes.get(code, 0) + n
-            ok_ids = skillreview.resolvable_threads(own, priors, payload.ledger, policy)
+            # A ledger this run did not post never clears a thread: with no write, only the
+            # posted ledgers clear, and this round's ledger may still keep a thread open.
+            new = payload.ledger if wrote_now else None
+            ok_ids = skillreview.resolvable_threads(own, priors, new, policy)
+            host_ids = skillreview.pending_resolves(own, priors, policy, new)
+            if not wrote_now:
+                ok_ids &= skillreview.resolvable_threads(own, priors, payload.ledger, policy)
+                host_ids = [i for i in host_ids if i in ok_ids]
             bindings = skillreview.thread_bindings(priors)
-            host_ids = skillreview.pending_resolves(own, priors, policy, payload.ledger)
         except (TypeError, AttributeError, KeyError, ValueError):
             # Malformed history after the write: resolve and reply nothing.
             note("ledger_unreadable")
@@ -2013,18 +2049,31 @@ def _publish_skill_review(
                 argv = ["api", "graphql", "-f", f"query={RESOLVE_MUTATION}", "-F", f"id={tid}"]
                 writes.append(("resolve", argv))
         if want_reply:
-            due = {}
-            for n in own:
-                cid = skillreview.skill_reply_target(n, bindings, payload.ledger or {}, policy)
+            due, others = {}, set()
+            for n in nodes:
+                if skillreview.own_thread(n, policy):
+                    cid = skillreview.skill_reply_target(n, bindings, payload.ledger or {}, policy)
+                else:
+                    cid = skillreview.other_reply_target(n, policy)
+                    others.add(cid)
                 if cid is not None:
                     due[cid] = n
+            other_sent = 0
             for r in payload.replies or []:
+                other = r["comment_id"] in others
+                cap = skillreview.MAX_OTHER_REPLY_CHARS if other else MAX_REPLY_CHARS
                 if r["comment_id"] not in due:
                     note("reply_not_due")
-                elif len(r["body"]) > MAX_REPLY_CHARS or not r["body"].strip():
+                elif len(r["body"]) > cap or not r["body"].strip():
                     note("reply_refused")
+                elif other and other_sent >= skillreview.MAX_OTHER_REPLIES:
+                    note("reply_over_cap")
                 else:
                     due.pop(r["comment_id"])  # one reply per thread
+                    if other:
+                        other_sent += 1
+                        # No mention ping in a thread someone else started.
+                        r = {**r, "body": skillreview.quiet_mentions(r["body"])}
                     argv = [
                         "api", "-X", "POST",
                         f"repos/{repo}/pulls/{pr_number}/comments/{r['comment_id']}/replies",
@@ -2790,6 +2839,7 @@ def review_pr(
                 now=now,
             )
         pending_resolve: list[str] = []
+        cleared_threads: list[str] = []
         force_write = False
         if skill_policy is not None:
             # The skill must know its own earlier open findings and round: a read failure just
@@ -2811,9 +2861,14 @@ def review_pr(
                     pending_resolve = skillreview.pending_resolves(
                         nodes or [], prior_leds, skill_policy
                     )[: skillreview.MAX_PENDING_RESOLVE]
+                    # Every cleared own thread, a person's last word included: the skill reads
+                    # each one end to end and decides whether to resolve it.
+                    cleared_threads = skillreview.cleared_own_threads(
+                        nodes or [], prior_leds, skill_policy
+                    )[: skillreview.MAX_PENDING_RESOLVE]
                     # Force a write at most once per head: a resolve that always fails (a
                     # refusing wrapper, a token or login problem) must not block every round.
-                    force_write = bool(pending_resolve) and not any(
+                    force_write = bool(pending_resolve or cleared_threads) and not any(
                         str(led.get("reviewed_sha") or "").lower() == pinned_sha.lower()
                         for led in prior_leds
                     )
@@ -2832,6 +2887,8 @@ def review_pr(
                 prior_open=prior_open,
                 prior_round=prior_round,
                 pending_resolve=pending_resolve if force_write else None,
+                cleared_threads=cleared_threads,
+                must_write=force_write,
                 tickets=tickets,
                 tickets_missing=tickets_missing,
             )

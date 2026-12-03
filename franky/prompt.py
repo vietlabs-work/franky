@@ -681,6 +681,8 @@ def build_skill_review_prompt(
     prior_open: list[tuple[str, str | None]] | None = None,
     prior_round: int | None = None,
     pending_resolve: list[str] | None = None,
+    cleared_threads: list[str] | None = None,
+    must_write: bool = False,
     tickets: list[str] | None = None,
     tickets_missing: bool = False,
 ) -> str:
@@ -693,7 +695,9 @@ def build_skill_review_prompt(
     `tickets` / `tickets_missing` work as in `build_review_pr_prompt`: the container has no JIRA
     CLI, so the host-fetched ticket text replaces the skill's own ticket step.
     `pending_resolve` lists the host-checked ids of own open threads whose finding is already
-    cleared: the round must write so the host can resolve them.
+    cleared: the round must write so the host can resolve them. `cleared_threads` lists every
+    own open thread whose finding a prior ledger cleared, a person's last comment included: the
+    skill reads each one end to end and lists it in `resolve` when nothing in it disputes the fix.
     """
     persona = load_persona()
     begin, end = f"FRANKY_REVIEW_{nonce}_BEGIN", f"FRANKY_REVIEW_{nonce}_END"
@@ -738,6 +742,21 @@ def build_skill_review_prompt(
             "`ledger_update: null`), because the host resolves threads only after a write in "
             "the same run.\n"
         )
+    cleared_note = ""
+    if cleared_threads:
+        cleared_note = (
+            "- Host note (trusted): these threads of yours are open, but your earlier ledger "
+            f"already cleared their findings: {', '.join(f'`{t}`' for t in cleared_threads)}. "
+            'Read each one end to end. List it in "resolve" when the fix holds at this head '
+            "and no later comment disputes it; otherwise keep the finding open and reply. Never "
+            "end with a terminal `done` while you list one: return a review round, "
+            + (
+                "and post a review or a ledger update (no ledger of yours is on this head yet, "
+                "and the host resolves only after a write or on such a ledger).\n"
+                if must_write
+                else "with `review: null` when there is nothing new to post.\n"
+            )
+        )
     jira_line = (
         "- This container has no Jira CLI. Where the skill reads a ticket, use the FRANKY_TICKET "
         "block instead"
@@ -763,10 +782,16 @@ def build_skill_review_prompt(
         f"{jira_line}"
         f"- Check out the PR in a disposable workspace (`gh pr checkout {pr_url}`), then run "
         f"`git checkout --detach {head_sha}` and review exactly that commit.\n"
+        "- Before you decide, read EVERY open review thread on the PR end to end (all comments, "
+        "by anyone, not only the first): `gh api graphql` on `pullRequest.reviewThreads` with "
+        "`comments(first:100)`, following `pageInfo` for both threads and comments until "
+        "`hasNextPage` is false. A reply can fix, dispute or answer a finding, so decide each "
+        "verdict from the whole thread. If a read is incomplete, resolve nothing in that "
+        "thread.\n"
         "- GitHub writes fail in this container: never post, edit, reply, resolve, approve or "
         "request changes. Where the skill posts or edits something, put the exact payload in the "
         "sentinel below instead. The host validates and posts it, always as a COMMENT.\n"
-        f"{prior}{pending}"
+        f"{prior}{pending}{cleared_note}"
         f"- Your GitHub login is `{policy.bot_login}` (the `GH_LOGIN` variable is set to it). Use "
         "it instead of `gh api user`.\n"
         "- END your response with EXACTLY ONE machine-readable block and NO text after it (one "
@@ -786,6 +811,10 @@ def build_skill_review_prompt(
         "finding is still open and whose last comment is not yours (a human or another bot "
         "posted after you); `comment_id` is the thread's first comment id, and the body starts "
         f"`Rechecked at {head_sha[:7]}: still open.` followed by one sentence of code evidence. "
+        '"replies" may also hold one reply per open thread SOMEONE ELSE started whose last '
+        "comment is not yours, only when it helps: answer a question, or give code evidence for "
+        'or against a claim. Never list such a thread in "resolve": its author resolves it. '
+        "Keep every reply short (at most 80 words) and factual. "
         "Keep each finding's `comment_url` (its thread link) in the ledger: the host matches "
         "threads to findings by it.\n"
         "- Write the payload JSON to a file first, then validate and compact it with "
