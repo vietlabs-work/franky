@@ -2578,7 +2578,7 @@ def test_replies_on_others_threads_are_capped_and_ping_nobody(monkeypatch, tmp_p
     dev = {"databaseId": 9, "author": {"login": "dev", "__typename": "User"}}
     threads = [node(f"T{i}", "a.py", cid=500 + i, login="dev", typename="User", last=dev)
                for i in range(7)]  # fmt: skip
-    replies = [{"comment_id": 500 + i, "body": f"Ask @dev or `@Masked` {i}."} for i in range(6)]
+    replies = [{"comment_id": 500 + i, "body": f"Ask @dev or `@org/team {i}."} for i in range(6)]
     replies.append({"comment_id": 506, "body": "x" * 801})
     calls, _ = setup_run(
         monkeypatch, tmp_path, review_payload(ledger([]), replies=replies), threads=threads
@@ -2589,7 +2589,7 @@ def test_replies_on_others_threads_are_capped_and_ping_nobody(monkeypatch, tmp_p
     assert len(sent) == 5 and data["threads_replied"] == 5
     assert data["skill_notes"] == ["reply_over_cap:1", "reply_refused:1"]
     body = sent[0][-1]
-    assert "@\u200bdev" in body and "`@Masked`" in body
+    assert "@\u200bdev" in body and "`@\u200borg/team" in body and "@d" not in body
 
 
 def test_an_unbound_thread_recovers_after_its_clearing_resolve_failed():

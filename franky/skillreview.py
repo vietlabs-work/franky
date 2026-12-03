@@ -1000,11 +1000,12 @@ def skill_reply_target(
 
 MAX_OTHER_REPLIES = 5  # replies per round on threads someone else started
 MAX_OTHER_REPLY_CHARS = 800
-_MENTION_RE = re.compile(r"(?<![\w`])@(?=[A-Za-z0-9])")
+_MENTION_RE = re.compile(r"@(?=[A-Za-z0-9])")
 
 
 def quiet_mentions(text: str) -> str:
-    """An `@name` outside a code span start gets a zero-width space, so it pings nobody."""
+    """Every `@name` (code spans too: an unbalanced backtick must not reopen a ping) gets a
+    zero-width space after the `@`, so it pings no user or team."""
     return _MENTION_RE.sub("@\u200b", text)
 
 
