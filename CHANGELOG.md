@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.14] - 2026-12-03
+
 - Fixed: a skill review round with nothing new to post now resolves its own fixed threads. Resolve and reply needed a review write in the same run, so a quiet round on an approved PR left them open. The bot's own ledger review at the live head now counts as that proof, for a quiet review round and a terminal `done`.
 - Changed: the skill prompt asks the agent to read every open review thread end to end before it decides, and names the bot's own open threads whose finding is already cleared, also when a person commented last.
 - Fixed: an unbound thread whose clearing resolve failed now resolves in a later round. It matches the one finding ever open on its anchors, across the prior ledgers.
