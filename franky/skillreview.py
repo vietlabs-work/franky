@@ -869,6 +869,19 @@ def resolvable_threads(
         for f in prior.get("findings") or []
         if isinstance(f, dict) and f.get("id") not in bound and finding_state(f, policy) == "open"
     } - {None}
+    # Every unbound finding ever open at a loc, in any usable ledger: a thread whose resolve
+    # failed after its finding cleared can still match the one finding it was raised for.
+    history: dict[tuple[str, int], set[str]] = {}
+    for led in good:
+        for f in led.get("findings") or []:
+            if (
+                isinstance(f, dict)
+                and isinstance(f.get("id"), str)
+                and f["id"] not in bound
+                and finding_state(f, policy) == "open"
+                and _loc(f) is not None
+            ):
+                history.setdefault(_loc(f), set()).add(f["id"])
     out = set()
     for n in nodes:
         if not own_thread(n, policy) or not isinstance(n.get("id"), str):
@@ -883,6 +896,11 @@ def resolvable_threads(
                 out.add(n["id"])
         elif len(anchors & prior_open) == 1 and anchors & fallback:
             out.add(n["id"])
+        else:
+            fids = set().union(*(history.get(a, set()) for a in anchors))
+            fid = next(iter(fids)) if len(fids) == 1 else None
+            if fid in latest and finding_state(latest[fid], policy) == "cleared":
+                out.add(n["id"])
     return out
 
 
@@ -978,3 +996,48 @@ def skill_reply_target(
     ):
         return None
     return cid
+
+
+MAX_OTHER_REPLIES = 5  # replies per round on threads someone else started
+MAX_OTHER_REPLY_CHARS = 800
+_MENTION_RE = re.compile(r"@(?=[A-Za-z0-9])")
+
+
+def quiet_mentions(text: str) -> str:
+    """Every `@name` (code spans too: an unbalanced backtick must not reopen a ping) gets a
+    zero-width space after the `@`, so it pings no user or team."""
+    return _MENTION_RE.sub("@\u200b", text)
+
+
+def other_reply_target(node: object, policy: SkillPolicy) -> int | None:
+    """The first-comment databaseId when the skill may reply on an open thread someone else
+    started (a person or another bot), else None: the bot never resolves such a thread, it may
+    only answer in it. No reply when the bot itself wrote the last comment (one reply per turn
+    of the discussion). Anything malformed fails closed."""
+    if not isinstance(node, dict) or node.get("isResolved") is not False:
+        return None
+    comments = node.get("comments")
+    nodes = comments.get("nodes") if isinstance(comments, dict) else None
+    first = nodes[0] if isinstance(nodes, list) and nodes and isinstance(nodes[0], dict) else None
+    if first is None or not isinstance(first.get("author"), dict):
+        return None
+    if is_bot_author(first.get("author"), policy):
+        return None
+    cid = _first_comment_id(node)
+    last = node.get("last")
+    tails = last.get("nodes") if isinstance(last, dict) else None
+    tail = tails[0] if isinstance(tails, list) and len(tails) == 1 else None
+    if cid is None or not isinstance(tail, dict) or type(tail.get("databaseId")) is not int:
+        return None
+    author = tail.get("author")
+    if not isinstance(author, dict) or _ours(author, policy):
+        return None
+    return cid
+
+
+def cleared_own_threads(nodes: list, priors: list[dict], policy: SkillPolicy) -> list[str]:
+    """Ids of the bot's own open threads whose finding a prior ledger already cleared, whoever
+    wrote the last comment. The prompt asks the skill to read each one end to end and decide;
+    unlike `pending_resolves`, a thread a person answered last is listed too. Safe ids, sorted."""
+    ids = resolvable_threads(nodes, priors, None, policy)
+    return sorted(i for i in ids if _THREAD_ID_RE.match(i))

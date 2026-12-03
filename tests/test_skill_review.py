@@ -1103,8 +1103,10 @@ def test_a_skill_missing_from_the_team_setup_is_a_config_error(monkeypatch, tmp_
 # --- identity, ordering, anchors, paths (fix round) ---------------------------------------------
 
 
-def resolve_case(monkeypatch, tmp_path, *, post=None, review=True, thread_line=2, heads=None):
-    prior = ledger([finding("a", "y.py:2")])
+def resolve_case(
+    monkeypatch, tmp_path, *, post=None, review=True, thread_line=2, heads=None, prior_sha=SHA
+):
+    prior = ledger([finding("a", "y.py:2")], reviewed_sha=prior_sha)
     new = ledger([finding("a", "y.py:2", "fixed")])
     payload = review_payload(new, resolve=["T-y"])
     if not review:
@@ -1147,10 +1149,15 @@ def test_a_poster_that_is_not_the_bot_blocks_resolve(monkeypatch, tmp_path):
     assert data["skill_notes"] == ["identity_mismatch:1"]
 
 
-def test_resolve_needs_a_write_in_the_same_run(monkeypatch, tmp_path):
-    calls, res, data = resolve_case(monkeypatch, tmp_path, review=False)
+def test_resolve_needs_a_write_or_a_bot_ledger_at_this_head(monkeypatch, tmp_path):
+    calls, res, data = resolve_case(monkeypatch, tmp_path, review=False, prior_sha=OLD)
     assert res.exit_code == 0 and not calls
     assert data["threads_resolved"] == 0 and data["skill_notes"] == ["resolve_no_ledger:1"]
+    # The bot's own ledger sits on this head but still lists the finding open: the quiet
+    # round's own ledger was never posted, so it cannot clear the thread.
+    calls, res, data = resolve_case(monkeypatch, tmp_path, review=False)
+    assert res.exit_code == 0 and not calls and data["threads_resolved"] == 0
+    assert data["skill_notes"] == ["resolve_not_cleared:1", "threads_on_head_ledger:1"]
 
 
 def test_the_head_is_checked_right_before_each_review_write(monkeypatch, tmp_path):
@@ -2255,9 +2262,15 @@ def test_a_quiet_review_round_is_refused_once_per_head_and_done_always_passes(
     resolves, data, _ = _pending_case(monkeypatch, tmp_path, DONE)
     assert data["status"] == "review_complete" and not resolves
     assert data["skill_notes"] == ["pending_resolve_skipped:1"]
-    # A bot ledger already at this head: the write was forced once, so a quiet round passes.
-    _r, data, text = _pending_case(monkeypatch, tmp_path, quiet_review(), at_head=True)
-    assert data["status"] == "review_complete" and "already cleared" not in text
+    # A bot ledger already at this head: the write was forced once, so a quiet round passes,
+    # and it resolves the thread on that ledger.
+    resolves, data, text = _pending_case(monkeypatch, tmp_path, quiet_review(), at_head=True)
+    assert data["status"] == "review_complete" and "after your write" not in text
+    assert len(resolves) == 1 and data["threads_resolved"] == 1
+    # So does a terminal `done`.
+    resolves, data, _ = _pending_case(monkeypatch, tmp_path, DONE, at_head=True)
+    assert data["status"] == "review_complete" and len(resolves) == 1
+    assert data["threads_resolved"] == 1
     _r, data, _ = _pending_case(monkeypatch, tmp_path, quiet_review(), extra=None)
     assert data["status"] == "review_complete"  # no --resolve-fixed: nothing is owed
 
@@ -2350,9 +2363,15 @@ def test_the_host_resolves_a_pending_thread_the_payload_left_out(monkeypatch, tm
 
 def test_a_person_commenting_last_makes_a_thread_not_pending(monkeypatch, tmp_path):
     human = {"databaseId": 101, "author": {"login": "dev", "__typename": "User"}}
+    # Not pending (the host never adds it), but the skill must read it and decide, and a
+    # quiet round with no ledger at this head must write once so it can be resolved.
     resolves, data, text = _pending_case(monkeypatch, tmp_path, quiet_review(), last=human)
-    assert data["status"] == "review_complete" and not resolves
-    assert "already cleared" not in text
+    assert data["status"] == "skill_payload_invalid" and not resolves
+    assert "already cleared their findings: `T1`" in text
+    resolves, data, _ = _pending_case(
+        monkeypatch, tmp_path, review_payload(ledger([], round=3)), last=human
+    )
+    assert data["status"] == "review_published" and not resolves  # not listed: left open
     # The agent may still list it: the normal gate applies, and the host adds nothing else.
     listed = review_payload(ledger([], round=3), resolve=["T1"])
     resolves, data, _ = _pending_case(monkeypatch, tmp_path, listed, last=human)
@@ -2483,3 +2502,118 @@ def test_an_update_that_would_erase_a_binding_posts_a_new_review(monkeypatch, tm
     assert _update_case(monkeypatch, tmp_path, target, cleared) == "POST"
     kept = ledger([bfinding("a", "a.py:3", 100)])
     assert _update_case(monkeypatch, tmp_path, target, kept) == "PUT"
+
+
+def test_a_quiet_round_resolves_threads_a_person_answered_once_the_head_ledger_cleared_them(
+    monkeypatch, tmp_path
+):
+    # Round 1 had no bindings; round 2 (at this head) bound and cleared both; the author
+    # answered last in each thread. The skill read them and lists both in a quiet round.
+    human = {"databaseId": 301, "author": {"login": "dev", "__typename": "User"}}
+    r1 = ledger([finding("a", "a.py:71"), finding("b", "b.py:23")], round=1, reviewed_sha=OLD)
+    r2 = ledger(
+        [bfinding("a", "a.py:62", 100, "fixed"), bfinding("b", "b.py:25", 200, "fixed")], round=2
+    )
+    payload = review_payload(ledger([], round=3), review=None, resolve=["T1", "T2"])
+    calls, _ = setup_run(
+        monkeypatch, tmp_path, payload,
+        reviews=[review_row(1, r1), review_row(2, r2, at="2026-10-02T00:00:00Z", state="APPROVED")],
+        threads=[node("T1", "a.py", cid=100, line=76, original=71, last=human),
+                 node("T2", "b.py", cid=200, line=26, original=23, last=human)],
+    )  # fmt: skip
+    res, data = run(tmp_path, "--thread", "--resolve-fixed")
+    assert res.exit_code == 0, res.output
+    assert data["threads_resolved"] == 2 and data["skill_notes"] == ["threads_on_head_ledger:1"]
+    assert not any(c[:3] == ["api", "-X", "POST"] for c in calls)  # no new review
+
+
+def test_other_reply_target_answers_only_open_threads_someone_else_started():
+    pol = policy()
+    dev = {"databaseId": 7, "author": {"login": "dev", "__typename": "User"}}
+    theirs = node(cid=300, login="dev", typename="User", last=dev)
+    assert skillreview.other_reply_target(theirs, pol) == 300
+    agent = node(cid=301, login="coderabbitai", typename="Bot")
+    assert skillreview.other_reply_target(agent, pol) == 301
+    ours_last = {"databaseId": 8, "author": {"login": "acme-bot", "__typename": "Bot"}}
+    assert skillreview.other_reply_target({**theirs, "last": {"nodes": [ours_last]}}, pol) is None
+    assert skillreview.other_reply_target(node(cid=302), pol) is None  # our own thread
+    assert skillreview.other_reply_target({**theirs, "isResolved": True}, pol) is None
+    assert skillreview.other_reply_target({**theirs, "last": None}, pol) is None
+
+
+def test_the_skill_may_reply_once_on_a_thread_someone_else_started(monkeypatch, tmp_path):
+    dev = {"databaseId": 401, "author": {"login": "dev", "__typename": "User"}}
+    payload = review_payload(
+        ledger([]), replies=[{"comment_id": 400, "body": "Yes: `a.py:7` checks it."},
+                             {"comment_id": 400, "body": "Twice."}],
+    )  # fmt: skip
+    calls, _ = setup_run(
+        monkeypatch, tmp_path, payload,
+        threads=[node("T9", "a.py", cid=400, login="dev", typename="User", last=dev)],
+    )  # fmt: skip
+    res, data = run(tmp_path, "--thread", "--reply-prior", "--resolve-fixed")
+    assert res.exit_code == 0, res.output
+    replies = [c for c in calls if any("comments/400/replies" in a for a in c)]
+    assert len(replies) == 1 and data["threads_replied"] == 1
+    assert data["skill_notes"] == ["reply_not_due:1"]
+    assert not any(c[:2] == ["api", "graphql"] and "id=T9" in c for c in calls)  # never resolved
+
+
+def test_cleared_own_threads_lists_a_thread_a_person_answered_last():
+    human = {"databaseId": 5, "author": {"login": "dev", "__typename": "User"}}
+    priors = [ledger([bfinding("a", "a.py:1", 100, "fixed"), bfinding("b", "b.py:1", 200)])]
+    nodes = [node("T1", cid=100, last=human), node("T2", cid=200), node("bad id", cid=100)]
+    assert skillreview.cleared_own_threads(nodes, priors, policy()) == ["T1"]
+    assert skillreview.pending_resolves(nodes, priors, policy()) == []
+
+
+def test_the_prompt_asks_for_every_thread_end_to_end_and_names_cleared_threads():
+    text = _prompt()
+    assert "read EVERY open review thread on the PR end to end" in text
+    assert "SOMEONE ELSE started" in text and "already cleared their findings" not in text
+    assert "already cleared their findings: `T1`" in _prompt(cleared_threads=["T1"])
+
+
+def test_replies_on_others_threads_are_capped_and_ping_nobody(monkeypatch, tmp_path):
+    dev = {"databaseId": 9, "author": {"login": "dev", "__typename": "User"}}
+    threads = [node(f"T{i}", "a.py", cid=500 + i, login="dev", typename="User", last=dev)
+               for i in range(7)]  # fmt: skip
+    replies = [{"comment_id": 500 + i, "body": f"Ask @dev or `@org/team {i}."} for i in range(6)]
+    replies.append({"comment_id": 506, "body": "x" * 801})
+    calls, _ = setup_run(
+        monkeypatch, tmp_path, review_payload(ledger([]), replies=replies), threads=threads
+    )
+    res, data = run(tmp_path, "--thread", "--reply-prior", "--resolve-fixed")
+    assert res.exit_code == 0, res.output
+    sent = [c for c in calls if any("/replies" in a for a in c)]
+    assert len(sent) == 5 and data["threads_replied"] == 5
+    assert data["skill_notes"] == ["reply_over_cap:1", "reply_refused:1"]
+    body = sent[0][-1]
+    assert "@\u200bdev" in body and "`@\u200borg/team" in body and "@d" not in body
+
+
+def test_an_unbound_thread_recovers_after_its_clearing_resolve_failed():
+    # Round 1 raised `a` at line 10 with no binding; round 2 cleared it, but the resolve failed.
+    priors = [
+        ledger([finding("a", "a.py:10")], round=1),
+        ledger([finding("a", "a.py:12", "fixed")], round=2),
+    ]
+    thread = [node("T1", "a.py", cid=100, line=14, original=10)]
+    assert resolvable(thread, priors, None) == {"T1"}
+    assert resolvable(thread, priors, ledger([finding("a", "a.py:12", "fixed")])) == {"T1"}
+    # Two findings ever open on its anchors: ambiguous, never resolved.
+    two = [ledger([finding("a", "a.py:10"), finding("b", "a.py:14")], round=1), priors[1]]
+    assert resolvable(thread, two, None) == set()
+    # Re-raised under a new id on that anchor: stays open.
+    assert resolvable(thread, priors, ledger([finding("c", "a.py:14")])) == set()
+
+
+def test_a_person_last_cleared_thread_forces_one_write_on_a_new_head(monkeypatch, tmp_path):
+    human = {"databaseId": 101, "author": {"login": "dev", "__typename": "User"}}
+    _r, data, text = _pending_case(monkeypatch, tmp_path, quiet_review(), last=human)
+    assert data["status"] == "skill_payload_invalid" and "skill_pending_resolve" in data["reason"]
+    assert "post a review or a ledger update" in text
+    # The skill writes and lists it: resolved after the write.
+    listed = review_payload(ledger([], round=3), resolve=["T1"])
+    resolves, data, _ = _pending_case(monkeypatch, tmp_path, listed, last=human)
+    assert len(resolves) == 1 and data["threads_resolved"] == 1
