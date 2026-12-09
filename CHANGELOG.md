@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Fixed: regular Unix-socket Docker connections no longer wait for Docker CLI plugins to read security options. Startup still refuses when it cannot verify the daemon's security options.
+
 ## [0.4.14] - 2026-12-03
 
 - Fixed: a skill review round with nothing new to post now resolves its own fixed threads. Resolve and reply needed a review write in the same run, so a quiet round on an approved PR left them open. The bot's own ledger review at the live head now counts as that proof, for a quiet review round and a terminal `done`.

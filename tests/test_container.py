@@ -48,7 +48,7 @@ def run_in_container(*args, **kwargs):
     """Materialize small fixture transcripts for historical output assertions."""
     from franky.transcript import Transcript
 
-    kwargs.setdefault("apparmor_selector", lambda _runner: None)
+    kwargs.setdefault("apparmor_selector", lambda: None)
     code, output = _run_in_container(*args, **kwargs)
     if isinstance(output, Transcript):
         with output:
@@ -77,8 +77,6 @@ def _orchestration_runner(task_proc_fn, *, fail_step=None, reap_fn=None):
 
     def runner(argv, **kwargs):
         calls.append(argv)
-        if argv[:3] == ["docker", "info", "--format"]:
-            return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
         if argv[:3] == ["docker", "rm", "-f"] and reap_fn is not None:
             return reap_fn(argv, **kwargs)
         if argv[:2] == ["docker", "exec"] and "curl" in argv:
@@ -152,7 +150,7 @@ def test_apparmor_selector_failure_aborts_before_resource_creation():
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
-    def fail(_runner):
+    def fail():
         raise container_mod.SecurityPolicyError("could not inspect Docker security options")
 
     code, out = run_in_container(_cfg(), ["pi"], runner=runner, env={}, apparmor_selector=fail)
@@ -1061,7 +1059,7 @@ def test_missing_apparmor_profile_has_install_command_in_blocking_output():
         runner=runner,
         env={},
         sleeper=NOOP_SLEEP,
-        apparmor_selector=lambda _runner: "franky-task",
+        apparmor_selector=lambda: "franky-task",
     )
 
     assert code == 125
@@ -1080,7 +1078,7 @@ def test_missing_apparmor_profile_has_install_command_in_streaming_output():
         sleeper=NOOP_SLEEP,
         progress=lambda _line: None,
         popen=_fake_popen_factory([MISSING_APPARMOR], returncode=125),
-        apparmor_selector=lambda _runner: "franky-task",
+        apparmor_selector=lambda: "franky-task",
     )
 
     assert code == 125
@@ -1140,7 +1138,13 @@ def test_quiet_run_spools_secret_across_byte_chunks_before_progress(tmp_path):
     proc = _FakePopen([])
     proc.stdout = io.BytesIO(("before " + secret + " after\n").encode())
     code, output = _run_in_container(
-        cfg, ["pi"], runner=runner, popen=lambda *a, **k: proc, sleeper=NOOP_SLEEP, env={}
+        cfg,
+        ["pi"],
+        runner=runner,
+        popen=lambda *a, **k: proc,
+        sleeper=NOOP_SLEEP,
+        env={},
+        apparmor_selector=lambda: None,
     )
     assert code == 0
     assert isinstance(output, Transcript)
@@ -1159,6 +1163,7 @@ def test_stream_timeout_keeps_redacted_partial_output():
         timeout=0,
         sleeper=NOOP_SLEEP,
         env={},
+        apparmor_selector=lambda: None,
     )
     with output:
         text = "".join(output.chunks())
