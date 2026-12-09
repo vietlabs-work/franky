@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.15] - 2026-12-09
+
 - Fixed: regular Unix-socket Docker connections no longer wait for Docker CLI plugins to read security options. Startup still refuses when it cannot verify the daemon's security options.
 
 ## [0.4.14] - 2026-12-03
