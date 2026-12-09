@@ -145,7 +145,7 @@ def run_smoke(
             raise ValueError(f"{name} did not fail with the required errno {expected}")
 
     try:
-        apparmor_profile = select_task_apparmor(bounded)
+        apparmor_profile = select_task_apparmor()
         argv = build_docker_argv(
             image,
             {},

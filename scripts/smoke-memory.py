@@ -196,7 +196,7 @@ def _apparmor_selector_kwargs(run_in_container, task_apparmor):
     """Reuse the outer selection without adding head-only Docker work to measurements."""
     if "apparmor_selector" not in inspect.signature(run_in_container).parameters:
         return {}
-    return {"apparmor_selector": lambda _runner: task_apparmor}
+    return {"apparmor_selector": lambda *_: task_apparmor}
 
 
 def _load_runtime_modules(repo):

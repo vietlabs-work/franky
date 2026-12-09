@@ -76,14 +76,13 @@ def test_helper_mounts_reject_anything_except_three_readonly_task_volumes(change
 
 def fake_runner(smoke, *, failed_probe=False, missing_filter=False, apparmor=False):
     calls = []
+    smoke.select_task_apparmor = lambda: "franky-task" if apparmor else None
 
     def runner(argv, **kwargs):
         calls.append((argv, kwargs))
         assert 0 < kwargs["timeout"] <= 60
         output = ""
-        if argv[:3] == ["docker", "info", "--format"]:
-            output = json.dumps(["name=apparmor"] if apparmor else ["name=seccomp"])
-        elif argv[:3] == ["docker", "inspect", "-f"]:
+        if argv[:3] == ["docker", "inspect", "-f"]:
             if argv[3] == "{{json .Mounts}}":
                 output = json.dumps(
                     [

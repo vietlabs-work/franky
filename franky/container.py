@@ -1733,7 +1733,7 @@ def run_in_container(
 
     try:
         try:
-            apparmor_profile = apparmor_selector(runner)
+            apparmor_profile = apparmor_selector()
         except SecurityPolicyError as exc:
             raise _AbortRun(f"franky: {exc} - refusing to run") from exc
         if runner is subprocess.run:

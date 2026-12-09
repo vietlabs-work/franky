@@ -5,8 +5,11 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 
 import pytest
 
@@ -174,37 +177,128 @@ def test_task_and_non_task_builders_select_explicit_profiles():
     )
 
 
+@pytest.fixture
+def docker_probe(tmp_path, monkeypatch):
+    reply = tmp_path / "reply"
+    pid_file = tmp_path / "docker.pid"
+    cli = tmp_path / "docker.py"
+    cli.write_text(
+        r"""
+import os
+from pathlib import Path
+import sys
+import time
+
+Path(sys.argv[2]).write_text(str(os.getpid()))
+args = sys.argv[3:]
+if args[:2] == ["context", "inspect"]:
+    print(os.environ.get("FAKE_DOCKER_ENDPOINT", "unix:///tmp/docker.sock"))
+    sys.exit(0)
+if args[:1] == ["info"] and os.environ.get("FAKE_DOCKER_LEGACY_REPLY"):
+    print(os.environ["FAKE_DOCKER_LEGACY_REPLY"])
+    sys.exit(0)
+if args == ["--host", "unix:///tmp/docker.sock", "system", "dial-stdio"]:
+    request = sys.stdin.buffer.raw
+    headers = bytearray()
+    while not headers.endswith(b"\r\n\r\n"):
+        byte = request.read(1)
+        if not byte:
+            sys.exit(2)
+        headers += byte
+    if not headers.startswith(b"GET /info HTTP/1.1\r\n"):
+        sys.exit(2)
+    sys.stdout.buffer.write(Path(sys.argv[1]).read_bytes())
+    sys.stdout.buffer.flush()
+    if os.environ.get("FAKE_DOCKER_STALL"):
+        time.sleep(10)
+    sys.exit(int(os.environ.get("FAKE_DOCKER_EXIT", "0")))
+time.sleep(10)
+"""
+    )
+    executable = tmp_path / "docker"
+    command = shlex.join([sys.executable, str(cli), str(reply), str(pid_file)])
+    executable.write_text(f'#!/bin/sh\nexec {command} "$@"\n')
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path))
+    monkeypatch.delenv("DOCKER_API_VERSION", raising=False)
+    monkeypatch.delenv("DOCKER_CUSTOM_HEADERS", raising=False)
+    return reply, pid_file
+
+
+def docker_http_reply(body, status=b"200 OK", *, body_size=None):
+    size = len(body) if body_size is None else body_size
+    return b"HTTP/1.1 " + status + b"\r\nContent-Length: %d\r\n\r\n" % size + body
+
+
 @pytest.mark.parametrize(
     ("options", "expected"),
+    [(["name=apparmor", "name=seccomp,profile=builtin"], "franky-task"), ([], None)],
+)
+def test_select_task_apparmor_works_with_stalled_docker_info(docker_probe, options, expected):
+    reply, _ = docker_probe
+    reply.write_bytes(docker_http_reply(json.dumps({"SecurityOptions": options}).encode()))
+    assert security.select_task_apparmor() == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
     [
-        (["name=apparmor", "name=seccomp,profile=builtin"], "franky-task"),
-        (["name=seccomp,profile=unconfined", "name=cgroupns"], None),
+        ("FAKE_DOCKER_ENDPOINT", "tcp://docker.example.test:2376/engine"),
+        ("FAKE_DOCKER_ENDPOINT", "ssh://docker.example.test"),
+        ("DOCKER_API_VERSION", "1.44"),
+        ("DOCKER_CUSTOM_HEADERS", "X-Route=test-daemon"),
+        ("config.json", '{"HttpHeaders": {"X-Route": "test-daemon"}}'),
     ],
 )
-def test_select_task_apparmor_uses_only_reported_daemon_support(options, expected):
-    def runner(argv, **kwargs):
-        assert argv == ["docker", "info", "--format", "{{json .SecurityOptions}}"]
-        assert kwargs["timeout"] == 3
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(options), stderr="")
+def test_select_task_apparmor_preserves_docker_routing(docker_probe, monkeypatch, name, value):
+    reply, _ = docker_probe
+    reply.write_bytes(docker_http_reply(b'{"SecurityOptions": []}'))
+    monkeypatch.setenv("FAKE_DOCKER_LEGACY_REPLY", '["name=apparmor"]')
+    if name == "config.json":
+        reply.with_name(name).write_text(value)
+    else:
+        monkeypatch.setenv(name, value)
+    assert security.select_task_apparmor() == "franky-task"
 
-    assert security.select_task_apparmor(runner) == expected
 
-
-@pytest.mark.parametrize("stdout", ["", "{}", '["name=apparmor", 1]', "not-json"])
-def test_select_task_apparmor_fails_closed_on_malformed_daemon_output(stdout):
-    def runner(argv, **kwargs):
-        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
-
+@pytest.mark.parametrize(
+    "reply_bytes",
+    [
+        b"",
+        b"not-http",
+        docker_http_reply(b"{}", b"503 Unavailable"),
+        docker_http_reply(b"{}"),
+        docker_http_reply(b'{"SecurityOptions": ["name=apparmor", 1]}'),
+        docker_http_reply(b'{"SecurityOptions": []}', body_size=100),
+        docker_http_reply(b"not-json"),
+        docker_http_reply(b"[" * 10_000 + b"]" * 10_000),
+        docker_http_reply(b"x" * (1024 * 1024)),
+    ],
+)
+def test_select_task_apparmor_refuses_invalid_daemon_response(docker_probe, reply_bytes):
+    reply, _ = docker_probe
+    reply.write_bytes(reply_bytes)
     with pytest.raises(security.SecurityPolicyError, match="security options"):
-        security.select_task_apparmor(runner)
+        security.select_task_apparmor()
 
 
-def test_select_task_apparmor_fails_closed_when_docker_info_fails():
-    def runner(argv, **kwargs):
-        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unavailable")
-
+def test_select_task_apparmor_refuses_failed_transport(docker_probe, monkeypatch):
+    reply, _ = docker_probe
+    reply.write_bytes(docker_http_reply(b'{"SecurityOptions": []}'))
+    monkeypatch.setenv("FAKE_DOCKER_EXIT", "1")
     with pytest.raises(security.SecurityPolicyError, match="security options"):
-        security.select_task_apparmor(runner)
+        security.select_task_apparmor()
+
+
+def test_select_task_apparmor_reaps_stalled_transport(docker_probe, monkeypatch):
+    reply, pid_file = docker_probe
+    reply.write_bytes(b"")
+    monkeypatch.setenv("FAKE_DOCKER_STALL", "1")
+    with pytest.raises(security.SecurityPolicyError, match="security options"):
+        security.select_task_apparmor()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
 
 
 def test_storage_preflight_selects_explicit_default_profile():

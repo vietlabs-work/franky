@@ -366,7 +366,13 @@ def test_run_in_container_run_id_pins_names():
 
     runner, calls = _orchestration_runner(task)
     container.run_in_container(
-        _cfg(), ["pi"], runner=runner, env={}, sleeper=NOOP_SLEEP, run_id="feedface1234"
+        _cfg(),
+        ["pi"],
+        runner=runner,
+        env={},
+        sleeper=NOOP_SLEEP,
+        run_id="feedface1234",
+        apparmor_selector=lambda: None,
     )
     # The task container is named from the run id.
     assert any(
