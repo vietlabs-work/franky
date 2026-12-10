@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Fixed: a skill review no longer refuses its whole payload (`skill_payload_shape`) when an inline comment sits on a route folder such as `pages/[id]/new.js`, `app/(group)/page.tsx` or `routes/users.$id.tsx`. A comment path may now hold any character except whitespace, control characters, backtick, `<`, `>`, `\`, `"`, `'`, `&` and a leading `/`.
+
 ## [0.4.15] - 2026-12-09
 
 - Fixed: regular Unix-socket Docker connections no longer wait for Docker CLI plugins to read security options. Startup still refuses when it cannot verify the daemon's security options.
