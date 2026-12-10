@@ -36,8 +36,9 @@ _LOC_RE = re.compile(r"^[^\s`<>]+:[1-9][0-9]*$")
 # Any ledger loc: one short line. Only a `_LOC_RE` loc anchors a thread; others (a PR-description
 # finding) are kept but never anchored.
 _LEDGER_LOC_RE = re.compile(r"^[^\x00-\x1f\x7f`<>]{1,200}$")
-# A repo-relative path that is inert inside a markdown code span and an HTML attribute.
-_PATH_RE = re.compile(r"^[A-Za-z0-9._@+=~,\-][A-Za-z0-9._@+=~,/\-]*$")
+# A repo-relative path that is inert inside a markdown code span and an HTML attribute. Route
+# folders such as `[id]`, `(group)` and `$slug` must anchor; no whitespace, so `_LOC_RE` can bind it.
+_PATH_RE = re.compile(r"^[^\s\x00-\x1f\x7f`<>\\\"'&/][^\s\x00-\x1f\x7f`<>\\\"'&]*$")
 MAX_REASON_CHARS = 300
 MAX_PATH_CHARS = 300
 MAX_RESOLVE = 100
