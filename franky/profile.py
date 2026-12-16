@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import setups
+from .config import TASK_SECRET_NAMES
 
 # The environment variable that puts the entrypoint into profile-wait mode: it blocks until the
 # host has streamed the bundle in and touched the ready marker. Name only carries policy, never
@@ -102,7 +103,7 @@ _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _CODEX_MCP_CONFIG = Path(".codex/franky-mcp.config.toml")
 _CLAUDE_MCP_CONFIG = Path(".claude/franky-mcp.json")
 CLAUDE_MCP_CONTAINER_PATH = "/home/franky/.claude/franky-mcp.json"
-_RESERVED_MCP_CREDENTIALS = frozenset(
+_RESERVED_MCP_CREDENTIALS = TASK_SECRET_NAMES | frozenset(
     {
         "HOME",
         "PATH",

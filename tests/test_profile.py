@@ -414,7 +414,15 @@ def test_load_profile_rejects_invalid_mcp_credential_name(tmp_path, name):
 
 @pytest.mark.parametrize(
     "name",
-    ["FRANKY_PROFILE_BUNDLE", "HOME", "HTTP_PROXY", "NO_PROXY", "DOCKER_HOST"],
+    [
+        "FRANKY_PROFILE_BUNDLE",
+        "HOME",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "DOCKER_HOST",
+        "NODE_AUTH_TOKEN",
+        "WTM_TOKEN",
+    ],
 )
 def test_load_profile_rejects_reserved_runtime_credential_name(tmp_path, name):
     cfg = tmp_path / "profile.toml"

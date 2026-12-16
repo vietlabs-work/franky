@@ -42,6 +42,8 @@ from .config import (
     MEMORY_MB_VAR,
     MODEL_VAR,
     RUNTIME_VAR,
+    TASK_SECRET_NAMES,
+    TASK_SECRET_VARS_VAR,
 )
 from .engine import (
     CLAUDE_TOKEN_VAR,
@@ -75,6 +77,7 @@ SECRET_KEYS: frozenset[str] = frozenset(
         | {credential for credential, _host in OPENCODE_PROVIDERS.values()}
         | {CLAUDE_TOKEN_VAR}
         | {JIRA_API_TOKEN_VAR}
+        | TASK_SECRET_NAMES
     )
     - {_OLLAMA_HOST}
 )
@@ -92,6 +95,7 @@ _NON_SECRET_SETTABLE_KEYS: frozenset[str] = frozenset(
         MODEL_VAR,
         EFFORT_VAR,
         RUNTIME_VAR,
+        TASK_SECRET_VARS_VAR,
         MEMORY_MB_VAR,
         DISK_MB_VAR,
         "FRANKY_ALLOWED_REPOS",

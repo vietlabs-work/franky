@@ -50,6 +50,27 @@ def test_load_config_happy_path_pi():
     assert cfg.passthrough_env["OPENROUTER_API_KEY"] == "sk-or-fake"
 
 
+@pytest.mark.parametrize(
+    "names", ["private-input", "NODE_AUTH_TOKEN,private-input", "WTM_TOKEN,", ",", "WTM_TOKEN=bad"]
+)
+def test_task_secret_vars_refuses_invalid_list_without_echoing_input(names):
+    with pytest.raises(ConfigError) as exc:
+        load_config(None, _env(FRANKY_TASK_SECRET_VARS=names))
+    assert (
+        str(exc.value) == "FRANKY_TASK_SECRET_VARS: only NODE_AUTH_TOKEN and WTM_TOKEN are allowed"
+    )
+
+
+@pytest.mark.parametrize("names", ["", "NODE_AUTH_TOKEN", "NODE_AUTH_TOKEN,WTM_TOKEN"])
+def test_task_secret_values_are_redacted_even_when_not_forwarded(names):
+    cfg = load_config(
+        None,
+        _env(FRANKY_TASK_SECRET_VARS=names, NODE_AUTH_TOKEN="fixture-npm", WTM_TOKEN="fixture-wtm"),
+    )
+    assert {"fixture-npm", "fixture-wtm"} <= set(cfg.secret_values())
+    assert not {"NODE_AUTH_TOKEN", "WTM_TOKEN"} & cfg.passthrough_env.keys()
+
+
 def test_resource_budgets_flow_to_container():
     from franky.container import build_docker_argv
 

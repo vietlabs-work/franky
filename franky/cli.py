@@ -36,11 +36,15 @@ from ._install import detect_install
 from .config import (
     GH_LOGIN_VAR,
     GH_TOKEN_VAR,
+    REDACT_TOKEN,
     RUNTIME_VAR,
     RUNTIMES,
+    TASK_SECRET_NAMES,
+    TASK_SECRET_VARS_VAR,
     Config,
     RepoSetup,
     load_config,
+    parse_task_secret_names,
     redact,
     repo_allowed,
     resolve_runtime,
@@ -2700,7 +2704,7 @@ def review_pr(
             raise ConfigError(str(exc)) from exc
 
         try:
-            cfg = load_config(engine, os.environ)
+            cfg = load_config(engine, os.environ, review_pr=True)
             # The host-side JIRA token/email are not in cfg.secret_values(); the ticket text
             # fetched below is the one place they could echo back, so redact them too.
             secrets = cfg.secret_values() + cfg_secrets_safe()
@@ -4592,7 +4596,11 @@ def cfg_secrets_safe() -> list[str]:
     names the invalid FRANKY_CODEX_AUTH_VOLUME value verbatim - that value is a volume NAME
     (policy, like an allowlist entry), never a credential, so it is deliberately not redacted.
     """
-    return [*jira_secret_strings(os.environ), *atlassian.stored_secrets(os.environ)]
+    return [
+        *jira_secret_strings(os.environ),
+        *atlassian.stored_secrets(os.environ),
+        *(value for name in TASK_SECRET_NAMES if (value := os.environ.get(name))),
+    ]
 
 
 # Heartbeats of the runs this process owns, keyed by job id (see jobs.Heartbeat). Populated by
@@ -7292,6 +7300,11 @@ def config_list(reveal: bool) -> None:
     for key in sorted(data):
         value = data[key]
         display = value if reveal else mask_value(key, value)
+        if key == TASK_SECRET_VARS_VAR:
+            try:
+                parse_task_secret_names(value)
+            except ConfigError:
+                display = REDACT_TOKEN
         click.echo(f"{key} = {display}")
 
 
@@ -7372,10 +7385,12 @@ def config_set(key: str, value: str | None, from_stdin: bool) -> None:
                     f"no value given for {key} and stdin is not a TTY. "
                     f"Pass it as `franky config set {key} <value>` or run in a terminal."
                 )
-            value = click.prompt(key)
+            value = click.prompt(key, hide_input=key == TASK_SECRET_VARS_VAR)
 
     path = config_file_path(dict(os.environ))
     try:
+        if key == TASK_SECRET_VARS_VAR:
+            parse_task_secret_names(value)
         set_value(path, key, value)
     except ValueError as exc:
         raise click.ClickException(f"could not write config: {exc}") from exc
