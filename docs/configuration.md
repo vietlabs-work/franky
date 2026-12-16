@@ -18,6 +18,7 @@ See [`config.example.toml`](../config.example.toml) for common settings.
 | Setting | Purpose |
 |---------|---------|
 | `FRANKY_RUNTIME` | `container` (default) or `host`. Any other value exits `3`. The process environment overrides the file. |
+| `FRANKY_TASK_SECRET_VARS` | Optional comma-separated list of `NODE_AUTH_TOKEN` and `WTM_TOKEN`. Franky forwards the listed, non-empty values only to `review-pr` containers. See [Review credentials](security.md#review-credentials). |
 
 `container` runs every pass in the hardened Docker task described in [Security](security.md). `host` runs the engine as your user under the engine's own OS sandbox and needs no Docker, images or proxy. It is an opt-in for hosts where Docker is not usable. It is never a fallback: Franky does not switch runtime on a Docker failure.
 

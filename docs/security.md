@@ -35,6 +35,12 @@ A profile with a `team` setup also loads the repository's own skills and rules b
 
 Read [`AGENTS.md`](../AGENTS.md) before changing security, container, egress, profile, or resource code.
 
+## Review credentials
+
+Set [`FRANKY_TASK_SECRET_VARS`](configuration.md#runtime) to opt in to forwarding `NODE_AUTH_TOKEN` or `WTM_TOKEN` from Franky's environment to a `review-pr` container. Build, plan, iterate, and host runtime processes run without these credentials.
+
+PR code, including package install scripts, can read the tokens and exfiltrate them through hosts already on the egress allowlist. Enable this only for repos whose PR code you trust with these credentials. Franky redacts exact token values from posted output and logs. Encoded or split values can escape redaction.
+
 ## Host runtime
 
 `FRANKY_RUNTIME=host` ([configuration](configuration.md#runtime)) trades the container boundary for one macOS Seatbelt profile around the engine. It is an explicit opt-in and never a fallback. The container stays the default and its code path is unchanged. It runs on macOS only: the profile is the only boundary, so any other platform refuses (exit `3`).

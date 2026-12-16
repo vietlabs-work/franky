@@ -283,7 +283,7 @@ def test_secret_keys_contains_jira_api_token() -> None:
 
 
 def test_secret_keys_is_exact_union() -> None:
-    """SECRET_KEYS must equal the union of the imported constants - no extra, no missing."""
+    """SECRET_KEYS covers engine, GitHub, JIRA and review credentials."""
     expected = (
         frozenset({GH_TOKEN_VAR})
         | frozenset(PI_PROVIDER_VARS)
@@ -291,6 +291,7 @@ def test_secret_keys_is_exact_union() -> None:
         | frozenset(credential for credential, _host in OPENCODE_PROVIDERS.values())
         | frozenset({CLAUDE_TOKEN_VAR})
         | frozenset({JIRA_API_TOKEN_VAR})
+        | frozenset({"NODE_AUTH_TOKEN", "WTM_TOKEN"})
     ) - frozenset({"OLLAMA_HOST"})  # the one URL excluded from the credential set
     assert SECRET_KEYS == expected
 

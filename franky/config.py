@@ -32,6 +32,8 @@ GH_LOGIN_VAR = "GH_LOGIN"
 NON_SECRET_ENV = frozenset({GH_LOGIN_VAR})
 ALLOWED_REPOS_VAR = "FRANKY_ALLOWED_REPOS"
 EXTRA_ALLOWED_DOMAINS_VAR = "FRANKY_EXTRA_ALLOWED_DOMAINS"
+TASK_SECRET_VARS_VAR = "FRANKY_TASK_SECRET_VARS"
+TASK_SECRET_NAMES = frozenset({"NODE_AUTH_TOKEN", "WTM_TOKEN"})
 MODEL_VAR = "FRANKY_MODEL"
 EFFORT_VAR = "FRANKY_EFFORT"
 _EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -109,6 +111,7 @@ class Config:
     atlassian_tools: bool = False
     repo_setup: RepoSetup | None = None
     runtime: str = "container"
+    task_secrets: list[str] = field(default_factory=list, repr=False)
 
     def enable_atlassian(self, token: str) -> None:
         """Turn the Atlassian tools on: the short-lived access token (as a header value), the MCP
@@ -134,7 +137,7 @@ class Config:
         # The stored Atlassian login (refresh token, current and previous access tokens, client
         # secret) is redacted from every run whether or not the tools are on.
         held = stored_secrets(os.environ)
-        return list(dict.fromkeys([*values, *self.jira_secrets, *held]))
+        return list(dict.fromkeys([*values, *self.jira_secrets, *self.task_secrets, *held]))
 
 
 def validate_allowlist_entry(entry: str) -> None:
@@ -171,7 +174,17 @@ def resolve_runtime(env: Mapping[str, str]) -> str:
     return value
 
 
-def load_config(flag_engine: str | None, env: Mapping[str, str]) -> Config:
+def parse_task_secret_names(value: str) -> list[str]:
+    """Validate the opt-in list without exposing any of its contents on error."""
+    names = value.split(",") if value else []
+    if not TASK_SECRET_NAMES.issuperset(names):
+        raise ConfigError(f"{TASK_SECRET_VARS_VAR}: only NODE_AUTH_TOKEN and WTM_TOKEN are allowed")
+    return names
+
+
+def load_config(
+    flag_engine: str | None, env: Mapping[str, str], *, review_pr: bool = False
+) -> Config:
     """Resolve engine + build the fail-closed passthrough env.
 
     Order of refusals (all fail-closed; no exception message ever contains a secret VALUE,
@@ -198,6 +211,9 @@ def load_config(flag_engine: str | None, env: Mapping[str, str]) -> Config:
             f"{RUNTIME_VAR}=host supports only the {' and '.join(HOST_ENGINES)} engines "
             f"(they ship an OS sandbox); engine '{engine.name}' needs the container runtime"
         )
+
+    task_secret_names = parse_task_secret_names(env.get(TASK_SECRET_VARS_VAR, ""))
+    task_secrets = {name: value for name in TASK_SECRET_NAMES if (value := env.get(name))}
 
     raw_allowed = env.get(ALLOWED_REPOS_VAR, "") or ""
     allowed = [r.strip() for r in raw_allowed.split(",") if r.strip()]
@@ -264,6 +280,10 @@ def load_config(flag_engine: str | None, env: Mapping[str, str]) -> Config:
         raise AuthError(
             f"engine '{engine.name}' requires {', '.join(missing)} but they are unset - refusing"
         )
+    if review_pr and runtime == "container":
+        passthrough.update(
+            (name, task_secrets[name]) for name in task_secret_names if name in task_secrets
+        )
 
     # Extra egress-allowlist domains are OPTIONAL (not fail-closed): the default allowlist
     # already covers the provider + GitHub + registries; this is for the occasional extra
@@ -294,6 +314,7 @@ def load_config(flag_engine: str | None, env: Mapping[str, str]) -> Config:
         jira_secrets=jira_secret_strings(env),
         jira_email=(env.get(JIRA_EMAIL_VAR) or "").strip(),
         runtime=runtime,
+        task_secrets=list(task_secrets.values()),
     )
 
 

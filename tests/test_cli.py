@@ -13,6 +13,7 @@ import franky.jobs as jobs
 from click.testing import CliRunner
 
 from franky import __version__, franky_version
+from franky.container import build_docker_argv
 from franky.reviewpr import RESOLVE_MUTATION, THREADS_QUERY, build_review_findings
 from franky.schema import build_schema
 from franky._install import Install
@@ -1315,6 +1316,52 @@ def test_config_list_reveal_shows_plain_values(tmp_path, monkeypatch):
     res = CliRunner().invoke(cli.main, ["config", "list", "--reveal"])
     assert res.exit_code == 0, res.output
     assert "ghp_real" in res.output
+
+
+@pytest.mark.parametrize("options", [[], ["--reveal"]])
+def test_config_list_masks_invalid_task_secret_names(tmp_path, monkeypatch, options):
+    cfg_path = tmp_path / "config"
+    cfg_path.write_text('[franky]\nFRANKY_TASK_SECRET_VARS = "NODE_AUTH_TOKEN,fixture-npm"\n')
+    monkeypatch.setenv("FRANKY_CONFIG_FILE", str(cfg_path))
+
+    res = CliRunner().invoke(cli.main, ["config", "list", *options])
+
+    assert res.exit_code == 0, res.output
+    assert "FRANKY_TASK_SECRET_VARS = ***REDACTED***" in res.output
+    assert "fixture-npm" not in res.output
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_config_set_refuses_invalid_task_secret_names_without_echo(
+    tmp_path, monkeypatch, interactive
+):
+    cfg_path = tmp_path / "config"
+    original = '[franky]\nFRANKY_TASK_SECRET_VARS = "NODE_AUTH_TOKEN"\n'
+    cfg_path.write_text(original)
+    monkeypatch.setenv("FRANKY_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setattr(cli, "_stdin_is_interactive", lambda: interactive)
+    invalid = "NODE_AUTH_TOKEN,fixture-npm"
+    args = ["config", "set", "FRANKY_TASK_SECRET_VARS"]
+    if not interactive:
+        args.append(invalid)
+
+    res = CliRunner().invoke(cli.main, args, input=f"{invalid}\n" if interactive else None)
+
+    assert res.exit_code != 0
+    assert "only NODE_AUTH_TOKEN and WTM_TOKEN are allowed" in res.output
+    assert "fixture-npm" not in res.output
+    assert cfg_path.read_text() == original
+
+
+def test_config_set_and_list_accept_valid_task_secret_names(tmp_path, monkeypatch):
+    monkeypatch.setenv("FRANKY_CONFIG_FILE", str(tmp_path / "config"))
+    runner = CliRunner()
+    names = "NODE_AUTH_TOKEN,WTM_TOKEN"
+    res = runner.invoke(cli.main, ["config", "set", "FRANKY_TASK_SECRET_VARS", names])
+    assert res.exit_code == 0, res.output
+    res = runner.invoke(cli.main, ["config", "list"])
+    assert res.exit_code == 0, res.output
+    assert f"FRANKY_TASK_SECRET_VARS = {names}" in res.output
 
 
 def test_config_set_non_secret_positional(tmp_path, monkeypatch):
@@ -4023,6 +4070,98 @@ def _mc_review_setup(
 
     monkeypatch.setattr(cli, "run_gh", fake_run_gh)
     return seen_gh_calls
+
+
+@pytest.mark.parametrize(
+    "names, wtm, expected",
+    [
+        ("NODE_AUTH_TOKEN,WTM_TOKEN", "fixture-wtm", {"NODE_AUTH_TOKEN", "WTM_TOKEN"}),
+        ("NODE_AUTH_TOKEN,WTM_TOKEN", None, {"NODE_AUTH_TOKEN"}),
+        ("NODE_AUTH_TOKEN,WTM_TOKEN", "", {"NODE_AUTH_TOKEN"}),
+        ("WTM_TOKEN", "fixture-wtm", {"WTM_TOKEN"}),
+        ("", "fixture-wtm", set()),
+    ],
+)
+def test_review_pr_passes_only_listed_nonempty_task_secrets(monkeypatch, names, wtm, expected):
+    _fix_review_nonce(monkeypatch)
+    env = {**_review_env(), "FRANKY_TASK_SECRET_VARS": names, "NODE_AUTH_TOKEN": "fixture-npm"}
+    if wtm is not None:
+        env["WTM_TOKEN"] = wtm
+    posts = _mc_review_setup(monkeypatch, env=env)
+
+    def run(cfg, inner, **kwargs):
+        argv = build_docker_argv(kwargs["image"], cfg.passthrough_env, inner)
+        keys = {value for flag, value in zip(argv, argv[1:]) if flag == "-e"}
+        assert keys & {"NODE_AUTH_TOKEN", "WTM_TOKEN"} == expected
+        assert not any("fixture-npm" in arg or "fixture-wtm" in arg for arg in argv)
+        return 0, _review_block({"summary": "printed fixture-npm", "findings": [], "checks": []})
+
+    monkeypatch.setattr(cli, "run_in_container", run)
+    res = _review([])
+    assert res.exit_code == 0, res.output
+    assert "fixture-npm" not in res.output
+    assert posts.inputs and "***REDACTED***" in posts.inputs[0]
+    assert "fixture-npm" not in posts.inputs[0]
+
+
+def test_host_review_pr_omits_task_secrets_from_child_env(monkeypatch, tmp_path):
+    _fix_review_nonce(monkeypatch)
+    env = {
+        **_review_env(),
+        "FRANKY_RUNTIME": "host",
+        "CLAUDE_CODE_OAUTH_TOKEN": "fixture-claude",
+        "FRANKY_TASK_SECRET_VARS": "NODE_AUTH_TOKEN,WTM_TOKEN",
+        "NODE_AUTH_TOKEN": "fixture-npm",
+        "WTM_TOKEN": "fixture-wtm",
+    }
+    _mc_review_setup(monkeypatch, env=env)
+    monkeypatch.setattr(cli.hostrun, "preflight", lambda cfg: None)
+
+    def run(cfg, inner, **kwargs):
+        child = cli.hostrun.child_env(cfg, tmp_path / "home", tmp_path / "tmp", env)
+        assert not {"NODE_AUTH_TOKEN", "WTM_TOKEN"} & child.keys()
+        return 0, _review_block({"summary": "ok", "findings": [], "checks": []})
+
+    monkeypatch.setattr(cli.hostrun, "run_on_host", run)
+    res = _review(["--engine", "claude", "--no-publish"])
+    assert res.exit_code == 0, res.output
+
+
+@pytest.mark.parametrize(
+    "args, answers, outputs",
+    [
+        (["build", "add a flag", "--repo", "me/repo"], "", [f"opened {PR_URL}"]),
+        (
+            ["build", "add a flag", "--repo", "me/repo", "--plan-first"],
+            "y\n",
+            ["the plan", f"opened {PR_URL}"],
+        ),
+        (["iterate", PR_URL], "", ["pushed follow-up commits"]),
+    ],
+)
+def test_build_and_iterate_passes_omit_task_secrets(monkeypatch, args, answers, outputs):
+    _mc_setup(
+        monkeypatch,
+        env={
+            **_review_env(),
+            "FRANKY_TASK_SECRET_VARS": "NODE_AUTH_TOKEN,WTM_TOKEN",
+            "NODE_AUTH_TOKEN": "fixture-npm",
+            "WTM_TOKEN": "fixture-wtm",
+        },
+    )
+    monkeypatch.setattr(cli, "_stdin_is_interactive", lambda: True)
+    remaining = iter(outputs)
+
+    def run(cfg, inner, **kwargs):
+        argv = build_docker_argv(kwargs["image"], cfg.passthrough_env, inner)
+        assert "NODE_AUTH_TOKEN" not in argv
+        assert "WTM_TOKEN" not in argv
+        return 0, next(remaining)
+
+    monkeypatch.setattr(cli, "run_in_container", run)
+    res = CliRunner().invoke(cli.main, args, input=answers)
+    assert res.exit_code == 0, res.output
+    assert list(remaining) == []
 
 
 def test_review_pr_help_shows_no_publish_flag():
@@ -6984,6 +7123,7 @@ def _np_setup(
         seen["container"] += 1
         seen["inner"] = inner_argv
         seen["kwargs"] = kwargs
+        seen["passthrough_env"] = cfg.passthrough_env
         sink = kwargs.get("workspace_sink")
         if sink is not None and code == 0 and export:
             sink["status"] = export
@@ -7010,8 +7150,10 @@ def _np_build(*extra):
 
 def test_build_no_publish_branch_ready_contract(monkeypatch, tmp_path):
     env, seen = _np_setup(monkeypatch, tmp_path)
+    env.update(FRANKY_TASK_SECRET_VARS="NODE_AUTH_TOKEN", NODE_AUTH_TOKEN="fixture-npm")
     res = _np_build()
     assert res.exit_code == 0, res.output
+    assert "NODE_AUTH_TOKEN" not in seen["passthrough_env"]
     data = json.loads(res.stdout)
     assert data["status"] == "branch_ready" and data["exit_code"] == 0
     assert data["pr_url"] is None
