@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.16] - 2026-12-16
+
 - Fixed: a skill review no longer refuses its whole payload (`skill_payload_shape`) when an inline comment sits on a route folder such as `pages/[id]/new.js`, `app/(group)/page.tsx` or `routes/users.$id.tsx`. A comment path may now hold any character except whitespace, control characters, backtick, `<`, `>`, `\`, `"`, `'`, `&` and a leading `/`.
 
 ## [0.4.15] - 2026-12-09
