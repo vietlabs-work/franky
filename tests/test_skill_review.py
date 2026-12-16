@@ -254,6 +254,20 @@ def test_comment_shape_is_validated():
         assert code_of(review_payload(led, comments=[bad])) == "skill_payload_shape"
 
 
+def test_comment_path_allows_route_folders_and_refuses_unsafe_text():
+    led = ledger()
+    for good in (
+        "pages/insurance/pricing/[ruleSetId]/new.js",
+        "app/(marketing)/[...slug]/page.tsx",
+        "app/routes/users.$id.tsx",
+    ):
+        made = build(review_payload(led, comments=[{"path": good, "line": 1, "body": "b"}]))
+        assert made.comments[0]["path"] == good
+    for bad in ("a>b", "a\\b", "a\tb", 'a"b', "a'b", "a&b"):
+        bad_comment = {"path": bad, "line": 1, "body": "b"}
+        assert code_of(review_payload(led, comments=[bad_comment])) == "skill_payload_shape"
+
+
 def test_terminal_payload_posts_nothing_and_is_bounded():
     raw = {
         "kind": "terminal",
