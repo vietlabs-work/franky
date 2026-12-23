@@ -11,7 +11,7 @@ Franky stores `/work`, `/home/franky`, and `/tmp` in disposable disk volumes. On
 
 For two jobs on a 16 GiB Mac, allocate at least 6 GiB to Docker Desktop. Start with one active job per caller.
 
-Limits are ceilings, not reservations. The disk watchdog samples approximately every five seconds, so it is not a filesystem quota. Volume deletion is not secure erasure.
+Limits are ceilings, not reservations. The disk watchdog samples approximately every five seconds, so it is not a filesystem quota. It stops the run when it cannot measure disk use three times in a row. Volume deletion is not secure erasure.
 
 Reviews and planning passes avoid the nested Docker daemon's startup time and idle memory until they need Docker. Builds, iteration, resumes, diagnostics, and replays keep eager startup. Resource limits stay the same for two or four concurrent jobs; actual savings depend on how many passes need Docker.
 

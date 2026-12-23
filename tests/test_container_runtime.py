@@ -146,18 +146,50 @@ def test_storage_watchdog_mount_discovery_has_ten_second_total_deadline(monkeypa
     ],
 )
 def test_storage_watchdog_stops_task_when_sample_cannot_be_verified(sample):
-    runner, calls = _storage_runner(samples=(sample,), task_running=True)
+    runner, calls = _storage_runner(samples=(sample,) * 3, task_running=True)
     failures = []
 
     container._watch_storage(
-        "franky-run-test", "trusted-image", 1024, runner, _StopAfterSamples(1), failures, 60
+        "franky-run-test", "trusted-image", 1024, runner, _StopAfterSamples(9), failures, 60
     )
 
+    scripts = [call[-1] for call, _ in calls if call[:2] == ["docker", "exec"]]
+    assert len(scripts) == 3
+    assert all("timeout -s KILL 9 du " in script for script in scripts)
     reaps = [call for call, _ in calls if call[:3] == ["docker", "rm", "-f"]]
     assert failures == ["franky: could not verify task disk usage - stopping the run"]
     assert reaps.index(["docker", "rm", "-f", "-v", "franky-run-test-disk"]) < reaps.index(
         ["docker", "rm", "-f", "-v", "franky-run-test"]
     )
+
+
+def test_storage_watchdog_tolerates_failed_samples_until_three_in_a_row():
+    timeout = subprocess.TimeoutExpired(cmd=["docker", "exec"], timeout=10)
+    good = "10\n2097152\n"
+    runner, calls = _storage_runner(
+        samples=(timeout, "malformed\n", good, timeout, timeout, good), task_running=True
+    )
+    failures = []
+
+    container._watch_storage(
+        "franky-run-test", "trusted-image", 1024, runner, _StopAfterSamples(6), failures, 60
+    )
+
+    assert failures == []
+    assert ["docker", "rm", "-f", "-v", "franky-run-test"] not in [call for call, _ in calls]
+
+
+def test_storage_watchdog_still_enforces_the_budget_after_a_failed_sample():
+    runner, _ = _storage_runner(
+        samples=("malformed\n", f"{2048 * 1024}\n2097152\n"), task_running=True
+    )
+    failures = []
+
+    container._watch_storage(
+        "franky-run-test", "trusted-image", 1024, runner, _StopAfterSamples(9), failures, 60
+    )
+
+    assert failures == ["franky: task exceeded its disk budget"]
 
 
 def test_storage_watchdog_cleans_helper_and_exact_volumes_after_task_death():
@@ -166,10 +198,11 @@ def test_storage_watchdog_cleans_helper_and_exact_volumes_after_task_death():
     failures = []
 
     container._watch_storage(
-        "franky-run-test", "trusted-image", 1024, runner, _StopAfterSamples(1), failures, 60
+        "franky-run-test", "trusted-image", 1024, runner, _StopAfterSamples(9), failures, 60
     )
 
     argv = [call for call, _ in calls]
+    assert len([call for call in argv if call[:2] == ["docker", "exec"]]) == 1
     assert ["docker", "rm", "-f", "-v", "franky-run-test-disk"] in argv
     assert ["docker", "volume", "rm", "work-volume", "home-volume", "tmp-volume"] in argv
     assert ["docker", "rm", "-f", "-v", "franky-run-test"] not in argv
@@ -184,7 +217,7 @@ def test_storage_watchdog_cleans_helper_and_exact_volumes_after_task_death():
 
 @pytest.mark.parametrize("state", ["timeout", "invalid", "daemon-error"])
 def test_storage_watchdog_stops_task_when_liveness_is_unknown(state):
-    base_runner, calls = _storage_runner(samples=("malformed",))
+    base_runner, calls = _storage_runner(samples=("malformed",) * 3)
 
     def runner(argv, **kwargs):
         if argv[:4] == ["docker", "inspect", "-f", "{{.State.Running}}"]:
@@ -197,7 +230,7 @@ def test_storage_watchdog_stops_task_when_liveness_is_unknown(state):
 
     failures = []
     container._watch_storage(
-        "franky-run-test", "trusted-image", 1024, runner, _StopAfterSamples(1), failures, 60
+        "franky-run-test", "trusted-image", 1024, runner, _StopAfterSamples(9), failures, 60
     )
     assert failures == ["franky: could not verify task disk usage - stopping the run"]
     assert any(argv == ["docker", "rm", "-f", "-v", "franky-run-test"] for argv, _ in calls)

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Fixed: a busy Docker host no longer stops a healthy task on one failed disk measurement. The run now stops after three failed samples in a row, and a sample over the budget still stops it at once.
+- Changed: the Docker security options check at startup waits up to 10 seconds instead of 3. Startup still refuses when it cannot verify them.
+
 ## [0.4.18] - 2026-12-23
 
 - Changed: with `--resolve-fixed --reply-prior`, a skill review now reopens a resolved thread the bot started while its finding is still open, and posts one reply on every such thread each round, also when the bot wrote the last comment or the head did not change. The host writes a standard reply when the skill leaves one out. A round that could not answer an open finding (a terminal `done`, or a round that writes nothing on a new head) is refused with `skill_open_unanswered`. The result gains `threads_unresolved`. A host `gh` wrapper must allow the new `UNRESOLVE_MUTATION` shape; one that refuses it gets note `unresolve_failed` and the reply is still posted. See [docs/review.md](docs/review.md#what-the-host-posts).

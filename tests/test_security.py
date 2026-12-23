@@ -293,6 +293,7 @@ def test_select_task_apparmor_refuses_failed_transport(docker_probe, monkeypatch
 
 def test_select_task_apparmor_reaps_stalled_transport(docker_probe, monkeypatch):
     reply, pid_file = docker_probe
+    monkeypatch.setattr(security, "_DOCKER_PROBE_TIMEOUT", 2)
     reply.write_bytes(b"")
     monkeypatch.setenv("FAKE_DOCKER_STALL", "1")
     with pytest.raises(security.SecurityPolicyError, match="security options"):

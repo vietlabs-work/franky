@@ -45,7 +45,7 @@ class SecurityPolicyError(ValueError):
     """Docker host policy could not be selected safely."""
 
 
-_DOCKER_PROBE_TIMEOUT = 3
+_DOCKER_PROBE_TIMEOUT = 10  # a loaded host can need more than 3 seconds to answer
 _MAX_DOCKER_PROBE_BYTES = 1024 * 1024
 
 
