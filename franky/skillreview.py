@@ -815,8 +815,11 @@ def thread_bindings(priors: list[dict]) -> dict[int, str | None]:
 def reply_bindings(
     nodes: list, priors: list[dict], new: dict, policy: SkillPolicy
 ) -> dict[int, str | None]:
-    """`thread_bindings`, plus the bindings only the NEW ledger names. For unresolve and reply
-    only, never for a resolve.
+    """The bindings for unresolve and reply only, never for a resolve.
+
+    A prior binding counts only when a usable prior ledger puts the finding's `loc` on one of the
+    thread's anchors (a wrong pair the new ledger named last round is a prior binding now), and
+    when the new ledger does not pair its comment or its finding with something else.
 
     The skill learns a thread's `comment_url` one round after it raised the finding, so with
     prior bindings alone round 2 would stay silent. A new pair counts only when no prior ledger
@@ -824,8 +827,19 @@ def reply_bindings(
     newest usable prior ledger on the thread's anchors and the thread is the one unbound
     bot-started thread on that finding's `loc`. Anything ambiguous or tainted adds nothing."""
     good, tainted = _split_priors(priors)
-    out = thread_bindings(priors)
     named = _binding_pairs(priors)
+    pairs = _binding_pairs([new])
+    started = {_first_comment_id(n): thread_anchors(n) for n in nodes if bot_started(n, policy)}
+    locs: dict[str, set[tuple[str, int]]] = {}
+    for led in good:
+        for f in led.get("findings") or []:
+            if isinstance(f, dict) and isinstance(f.get("id"), str) and _loc(f) is not None:
+                locs.setdefault(f["id"], set()).add(_loc(f))
+    out: dict[int, str | None] = {}
+    for cid, fid in thread_bindings(priors).items():
+        conflict = any((c == cid) != (f == fid) for c, f in pairs)
+        on_anchor = locs.get(fid, set()) & started.get(cid, set())
+        out[cid] = fid if on_anchor and not conflict else None
     cids = {cid for cid, _fid in named}
     bound = {fid for _cid, fid in named} | tainted
     prior_loc = {
@@ -837,12 +851,8 @@ def reply_bindings(
         and finding_state(f, policy) == "open"
         and _loc(f) is not None
     }
-    anchors = {
-        _first_comment_id(n): thread_anchors(n)
-        for n in nodes
-        if bot_started(n, policy) and _first_comment_id(n) not in cids | {None}
-    }
-    for cid, fid in _unique(_binding_pairs([new])).items():
+    anchors = {cid: a for cid, a in started.items() if cid not in cids | {None}}
+    for cid, fid in _unique(pairs).items():
         if fid not in prior_loc or cid not in anchors:
             continue
         on_thread = [i for i, loc in prior_loc.items() if loc in anchors[cid]]
@@ -850,6 +860,16 @@ def reply_bindings(
         if on_thread == [fid] and on_loc == [cid]:
             out[cid] = fid
     return out
+
+
+def unbound_open(
+    nodes: list, bindings: dict[int, str | None], new: dict, policy: SkillPolicy
+) -> int:
+    """How many open new-ledger findings name a bot-started thread they got no binding to."""
+    started = {_first_comment_id(n) for n in nodes if bot_started(n, policy)}
+    still = [f for f in new.get("findings") or [] if finding_state(f, policy) == "open"]
+    pairs = _binding_pairs([{"findings": still}])
+    return sum(cid in started and bindings.get(cid) != fid for cid, fid in pairs)
 
 
 def binding_report(priors: list[dict]) -> tuple[int, int]:
@@ -1042,7 +1062,19 @@ def can_unresolve(node: dict) -> bool:
     )
 
 
-# No dot, slash or `@`: the id lands in a posted comment, so it can form no link or mention.
+MAX_OWN_REPLIES = 50  # threads the bot started that get a reply per round
+
+
+def postable(body: str, cap: int) -> bool:
+    """The text can be sent as one `gh` argument: not blank, within `cap`, no NUL, valid UTF-8."""
+    try:
+        body.encode()
+    except UnicodeEncodeError:
+        return False
+    return bool(body.strip()) and len(body) <= cap and "\0" not in body
+
+
+# The id lands in a posted comment in a code span, so it can form no link or mention.
 _REPLY_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
 
 
@@ -1051,7 +1083,7 @@ def fallback_reply(fid: object, sha: str, secrets: Iterable[str]) -> str:
     safe = isinstance(fid, str) and _REPLY_ID_RE.fullmatch(fid)
     return _final(
         f"Rechecked at {sha[:7]}: still open. Next: fix "
-        + (f"finding {fid}" if safe else "this finding")
+        + (f"finding `{fid}`" if safe else "this finding")
         + " from the latest review, or reply here with the evidence that it is wrong.",
         secrets,
     )

@@ -1494,6 +1494,8 @@ def _finish_skill_review(
     footer: str = "",
     pending_resolve: bool = False,
     force_write: bool = False,
+    owes_reply: bool = False,
+    head_ledger: bool = False,
 ):
     """Validate a skill run's payload and post it. Returns (status, reason, exit code, review
     url, review id, event, threads resolved, threads replied, threads unresolved, ledger, notes,
@@ -1503,7 +1505,11 @@ def _finish_skill_review(
     any review write the host resolves each one itself (`skillreview.pending_resolves`). A
     terminal round is never refused for them (note `pending_resolve_skipped`). `force_write`
     (pending, and no bot ledger is at this head yet) refuses a review round that writes nothing
-    with `skill_pending_resolve`, so the write is forced at most once per head."""
+    with `skill_pending_resolve`, so the write is forced at most once per head.
+
+    `owes_reply`: an earlier finding is still open and its thread gets a reply every round. A
+    terminal `done`, or a review round that writes nothing while no bot ledger is at this head
+    (`head_ledger`), could not post it and is refused with `skill_open_unanswered`."""
     try:
         payload = skillreview.build_payload(
             skillreview.parse_skill_payload(output, nonce, engine=engine),
@@ -1525,6 +1531,9 @@ def _finish_skill_review(
     )
     if force_write and quiet and payload.kind == "review":
         reason = "skill review payload refused (skill_pending_resolve)"
+        return ("skill_payload_invalid", reason, EXIT_AGENT, *([None] * 11), False)
+    if owes_reply and quiet and (payload.kind == "terminal" or not head_ledger):
+        reason = "skill review payload refused (skill_open_unanswered)"
         return ("skill_payload_invalid", reason, EXIT_AGENT, *([None] * 11), False)
 
     def done(
@@ -2044,7 +2053,11 @@ def _publish_skill_review(
                 if reply and has_open:
                     note("history_unreadable")
             elif want_reply:
-                bindings = skillreview.reply_bindings(nodes, priors, payload.ledger or {}, policy)
+                led = payload.ledger or {}
+                bindings = skillreview.reply_bindings(nodes, priors, led, policy)
+                unbound = skillreview.unbound_open(nodes, bindings, led, policy)
+                if unbound:
+                    notes["reply_unbound"] = unbound
         except (TypeError, AttributeError, KeyError, ValueError):
             # Malformed history after the write: no write on the bot's own threads.
             note("ledger_unreadable")
@@ -2077,8 +2090,16 @@ def _publish_skill_review(
                 if cid is not None:
                     due[cid] = n
 
+            own_sent = other_sent = 0
+
             def add_reply(cid: int, body: str) -> None:
+                nonlocal own_sent
                 node = due.pop(cid)  # one reply per thread
+                if cid not in others:
+                    if own_sent >= skillreview.MAX_OWN_REPLIES:
+                        note("reply_over_cap")
+                        return
+                    own_sent += 1
                 group = []
                 if resolve and cid not in others and skillreview.can_unresolve(node):
                     argv = [
@@ -2093,13 +2114,12 @@ def _publish_skill_review(
                 ]  # fmt: skip
                 writes.append([*group, ("reply", argv)])
 
-            other_sent = 0
             for r in payload.replies or []:
                 other = r["comment_id"] in others
                 cap = skillreview.MAX_OTHER_REPLY_CHARS if other else MAX_REPLY_CHARS
                 if r["comment_id"] not in due:
                     note("reply_not_due")
-                elif len(r["body"]) > cap or not r["body"].strip():
+                elif not skillreview.postable(r["body"], cap):
                     note("reply_refused")
                 elif other and other_sent >= skillreview.MAX_OTHER_REPLIES:
                     note("reply_over_cap")
@@ -2112,13 +2132,18 @@ def _publish_skill_review(
                     add_reply(r["comment_id"], body)
             for cid in [c for c in due if c not in others]:
                 body = skillreview.fallback_reply(bindings[cid], pinned_sha, secrets)
-                if len(body) > MAX_REPLY_CHARS or not body.strip():
-                    note("reply_refused")
-                else:
+                if skillreview.postable(body, MAX_REPLY_CHARS):
                     add_reply(cid, body)
+                else:
+                    note("reply_refused")
         # The head was checked just above; re-check before a group would pass 10 thread writes.
-        since = 0
+        # Three failed replies or resolves in a row stop the batch. A refused reopen does not
+        # count: an older wrapper refuses that shape alone.
+        since = failed = 0
         for group in writes:
+            if failed >= 3:
+                note("thread_writes_stopped")
+                break
             if since + len(group) > 10:
                 if stale():
                     break
@@ -2127,8 +2152,10 @@ def _publish_skill_review(
             for what, argv in group:
                 try:
                     gcode, _gout, gerr = gh(argv)
-                except (FrankyError, DockerError) as exc:
+                except (FrankyError, DockerError, ValueError) as exc:
                     gcode, gerr = 1, str(exc)
+                if what != "unresolve":
+                    failed = failed + 1 if gcode else 0
                 if gcode == 0:
                     if what == "resolve":
                         resolved += 1
@@ -2885,7 +2912,7 @@ def review_pr(
             )
         pending_resolve: list[str] = []
         cleared_threads: list[str] = []
-        force_write = False
+        force_write = owes_reply = head_ledger = False
         if skill_policy is not None:
             # The skill must know its own earlier open findings and round: a read failure just
             # leaves the prompt as before.
@@ -2898,6 +2925,11 @@ def review_pr(
                 ]
                 prior_open = skillreview.open_prior_findings(prior_leds, skill_policy)
                 prior_round = skillreview.prior_round(prior_leds)
+                head_ledger = any(
+                    str(led.get("reviewed_sha") or "").lower() == pinned_sha.lower()
+                    for led in prior_leds
+                )
+                owes_reply = bool(prior_open and resolve_fixed and reply_prior)
                 if resolve_fixed and prior_leds:
                     # Own threads bound to an already-cleared finding: this round must write.
                     nodes = _read_review_threads(
@@ -2913,12 +2945,10 @@ def review_pr(
                     )[: skillreview.MAX_PENDING_RESOLVE]
                     # Force a write at most once per head: a resolve that always fails (a
                     # refusing wrapper, a token or login problem) must not block every round.
-                    force_write = bool(pending_resolve or cleared_threads) and not any(
-                        str(led.get("reviewed_sha") or "").lower() == pinned_sha.lower()
-                        for led in prior_leds
-                    )
+                    force_write = bool(pending_resolve or cleared_threads) and not head_ledger
             except (TypeError, AttributeError, KeyError, ValueError):
-                prior_open, prior_round = [], None  # malformed history: prompt as before
+                # Malformed history: prompt as before, and nothing is owed.
+                prior_open, prior_round, owes_reply = [], None, False
             prompt = build_skill_review_prompt(
                 repo,
                 canonical_pr_url,
@@ -3050,6 +3080,8 @@ def review_pr(
                 footer=footer,
                 pending_resolve=bool(pending_resolve),
                 force_write=force_write,
+                owes_reply=owes_reply,
+                head_ledger=head_ledger,
             )
             if skill_ok:
                 # A minimal shape so a threaded run still commits its session; the skill reads
