@@ -2137,13 +2137,14 @@ def _publish_skill_review(
                 else:
                     note("reply_refused")
         # The head was checked just above; re-check before a group would pass 10 thread writes.
-        # Three failed replies or resolves in a row stop the batch. A refused reopen does not
-        # count: an older wrapper refuses that shape alone.
-        since = failed = 0
+        # Three failures in a row skip the rest of that kind only: resolve and reply can use
+        # different tokens. A refused reopen does not count: an older wrapper refuses that shape.
+        since = 0
+        failed = {"resolve": 0, "reply": 0}
         for group in writes:
-            if failed >= 3:
+            if failed[group[-1][0]] >= 3:
                 note("thread_writes_stopped")
-                break
+                continue
             if since + len(group) > 10:
                 if stale():
                     break
@@ -2154,8 +2155,8 @@ def _publish_skill_review(
                     gcode, _gout, gerr = gh(argv)
                 except (FrankyError, DockerError, ValueError) as exc:
                     gcode, gerr = 1, str(exc)
-                if what != "unresolve":
-                    failed = failed + 1 if gcode else 0
+                if what in failed:
+                    failed[what] = failed[what] + 1 if gcode else 0
                 if gcode == 0:
                     if what == "resolve":
                         resolved += 1

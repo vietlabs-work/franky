@@ -2947,7 +2947,18 @@ def test_three_failed_replies_in_a_row_stop_the_batch(monkeypatch, tmp_path):
     )
     assert len(out) == 3 and data["threads_replied"] == 0
     assert data["status"] == "review_published"
-    assert data["skill_notes"] == ["thread_writes_stopped:1"]
+    assert data["skill_notes"] == ["thread_writes_stopped:3"]
+
+
+def test_three_refused_resolves_skip_only_the_remaining_resolves(monkeypatch, tmp_path):
+    case = _many(6)
+    fs = [{**f, "status": "fixed"} if i < 5 else f for i, f in enumerate(case["new"]["findings"])]
+    case["new"] = ledger(fs, round=2)
+    refused = f"query={cli.RESOLVE_MUTATION}"
+    out, data = _failing_writes(monkeypatch, tmp_path, lambda a: refused in a, case)
+    assert [w[0] for w in out] == ["resolve"] * 3 + ["reply"] and out[-1][1] == "1005"
+    assert (data["threads_resolved"], data["threads_replied"]) == (0, 1)
+    assert data["skill_notes"] == ["thread_writes_stopped:2"]
 
 
 def test_refused_reopens_never_stop_the_batch(monkeypatch, tmp_path):
