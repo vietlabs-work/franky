@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.19] - 2026-12-23
+
 - Fixed: a busy Docker host no longer stops a healthy task on one failed disk measurement. The run now stops after three failed samples in a row, and a sample over the budget still stops it at once.
 - Changed: the Docker security options check at startup waits up to 10 seconds instead of 3. Startup still refuses when it cannot verify them.
 
