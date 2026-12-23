@@ -148,6 +148,7 @@ def build_result(
     dismissed_review_id: int | None = None,
     threads_resolved: int | None = None,
     threads_replied: int | None = None,
+    threads_unresolved: int | None = None,
     thread: dict | None = None,
     handoff: dict | None = None,
     context_sources: list | None = None,
@@ -197,7 +198,8 @@ def build_result(
 
     `review_event` (COMMENT | REQUEST_CHANGES | APPROVE) is the event the posted review really
     has, `threads_resolved` the number of threads `--resolve-fixed` resolved and `threads_replied`
-    the number `--reply-prior` replied on; all are `review-pr`-only and absent otherwise.
+    the number `--reply-prior` replied on, `threads_unresolved` the number of resolved threads a
+    skill review reopened; all are `review-pr`-only and absent otherwise.
     `signoff` ({reason, path, rule, more}) is present only when the human sign-off floor turned
     an APPROVE into a COMMENT. `dismissed_review_id` is present only when a skill review dismissed
     the bot's own stale APPROVE.
@@ -269,6 +271,8 @@ def build_result(
         result["threads_resolved"] = threads_resolved
     if threads_replied is not None:
         result["threads_replied"] = threads_replied
+    if threads_unresolved is not None:
+        result["threads_unresolved"] = threads_unresolved
     if context_sources is not None:
         result["context_sources"] = context_sources
     if ledger is not None:

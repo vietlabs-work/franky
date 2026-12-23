@@ -143,6 +143,7 @@ from .reviewpr import (
     MAX_REPLY_CHARS,
     MAX_THREAD_PAGES,
     RESOLVE_MUTATION,
+    UNRESOLVE_MUTATION,
     _APPROVE_MARKERS,
     SKILL_THREADS_QUERY,
     THREADS_QUERY,
@@ -1495,8 +1496,8 @@ def _finish_skill_review(
     force_write: bool = False,
 ):
     """Validate a skill run's payload and post it. Returns (status, reason, exit code, review
-    url, review id, event, threads resolved, threads replied, ledger, notes, review text,
-    sign-off, payload_ok).
+    url, review id, event, threads resolved, threads replied, threads unresolved, ledger, notes,
+    review text, sign-off, dismissed review id, payload_ok).
 
     `pending_resolve`: own threads bound to an already-cleared finding wait for a resolve; after
     any review write the host resolves each one itself (`skillreview.pending_resolves`). A
@@ -1513,10 +1514,10 @@ def _finish_skill_review(
         )
     except skillreview.SkillError as exc:
         reason = f"skill review payload refused ({exc.code}) - see the redacted log ({log_path})"
-        return ("skill_payload_invalid", reason, EXIT_AGENT, *([None] * 10), False)
+        return ("skill_payload_invalid", reason, EXIT_AGENT, *([None] * 11), False)
     except Exception:
         reason = f"skill review payload unreadable - see the redacted log ({log_path})"
-        return ("skill_payload_invalid", reason, EXIT_AGENT, *([None] * 10), False)
+        return ("skill_payload_invalid", reason, EXIT_AGENT, *([None] * 11), False)
     quiet = (
         payload.decision == "done"
         if payload.kind == "terminal"
@@ -1524,16 +1525,16 @@ def _finish_skill_review(
     )
     if force_write and quiet and payload.kind == "review":
         reason = "skill review payload refused (skill_pending_resolve)"
-        return ("skill_payload_invalid", reason, EXIT_AGENT, *([None] * 10), False)
+        return ("skill_payload_invalid", reason, EXIT_AGENT, *([None] * 11), False)
 
     def done(
         status, reason, code, url=None, rid=None, event=None, resolved=None, replied=None,
-        notes=None, link=None, text=None, signoff=None, dismissed=None,
+        unresolved=None, notes=None, link=None, text=None, signoff=None, dismissed=None,
     ):  # fmt: skip
         summary = skillreview.ledger_summary(payload, policy, pinned_sha, link or url)
         return (
-            status, reason, code, url, rid, event, resolved, replied, summary, notes, text,
-            signoff, dismissed, True,
+            status, reason, code, url, rid, event, resolved, replied, unresolved, summary, notes,
+            text, signoff, dismissed, True,
         )  # fmt: skip
 
     if payload.kind == "terminal":
@@ -1581,7 +1582,7 @@ def _finish_skill_review(
             reason = (
                 f"skill review payload refused ({exc.code}) - see the redacted log ({log_path})"
             )
-            return ("skill_payload_invalid", reason, EXIT_AGENT, *([None] * 10), False)
+            return ("skill_payload_invalid", reason, EXIT_AGENT, *([None] * 11), False)
         return done(
             "review_complete",
             "skill review validated (publish=False, nothing written to GitHub)",
@@ -1597,7 +1598,7 @@ def _finish_skill_review(
     )  # fmt: skip
     return done(
         r["status"], r["reason"], r["exit_code"], r["review_url"], r["review_id"], r["event"],
-        r["resolved"], r["replied"], r["notes"], signoff=r["signoff"],
+        r["resolved"], r["replied"], r["unresolved"], r["notes"], signoff=r["signoff"],
         dismissed=r["dismissed"],
     )  # fmt: skip
 
@@ -1694,10 +1695,12 @@ def _publish_skill_review(
 ) -> dict:
     """Post a validated skill payload through the host wrapper shapes; returns result fields.
 
-    Keys: status, reason, exit_code, review_url, review_id, event, resolved, replied, notes,
-    signoff. At most one review write: a COMMENT or APPROVE review (POST) or a ledger update
-    (PUT). Threads are resolved and replied on only after that write, with the head unmoved, and
-    only the bot's own open threads. Nothing is posted when the head moved.
+    Keys: status, reason, exit_code, review_url, review_id, event, resolved, replied,
+    unresolved, notes, signoff, dismissed. At most one review write: a COMMENT or APPROVE review
+    (POST) or a ledger update (PUT). Threads are written only after it, with the head unmoved.
+    Only the bot's own open threads are resolved. Every thread the bot started whose finding
+    this round's ledger lists open is reopened when resolved, then gets one reply, every round:
+    the payload's, else `skillreview.fallback_reply`. Nothing is posted when the head moved.
 
     An approvable round is a clean one (`skillreview.approval_eligible`: no open finding, no
     inline comment, no prior open finding left open or dropped, PR reviews readable). For such a
@@ -1730,6 +1733,7 @@ def _publish_skill_review(
 
     signoff = None
     dismissed = None
+    unresolved = None
 
     def result(status, reason, code, url=None, rid=None, event=None, resolved=None, replied=None):
         return {
@@ -1743,6 +1747,7 @@ def _publish_skill_review(
             "event": event,
             "resolved": resolved,
             "replied": replied,
+            "unresolved": unresolved,
             "notes": [f"{k}:{v}" for k, v in sorted(notes.items())],
         }
 
@@ -1769,7 +1774,9 @@ def _publish_skill_review(
     # cleared, no person last), even when the payload does not list them. A round with nothing to
     # post does the same on the bot's own ledger at this head (see `head_ledger` below).
     want_resolve = bool(resolve)
-    want_reply = bool(reply and payload.replies)
+    # An open finding owes a reply on its thread even when the payload lists none.
+    has_open = payload.kind == "review" and skillreview.ledger_counts(payload.ledger, policy)[0] > 0
+    want_reply = bool(reply and (payload.replies or has_open))
     # A clean round with no inline comment may be approved (when nothing on the PR contradicts it).
     clean_round = payload.kind == "review" and skillreview.approval_eligible(payload, [], policy)
     # Under --allow-approve a round that cannot approve must not leave a stale bot approval
@@ -1995,6 +2002,7 @@ def _publish_skill_review(
 
     resolved = 0 if resolve else None
     replied = 0 if reply else None
+    unresolved = 0 if resolve and reply else None
     wrote_now = wrote  # a review write in this run, before the head-ledger proof below
     if (want_resolve or want_reply) and not wrote and reviews is not None:
         # Nothing was written this round: the bot's own ledger review at this exact head (read
@@ -2030,13 +2038,19 @@ def _publish_skill_review(
             if not wrote_now:
                 ok_ids &= skillreview.resolvable_threads(own, priors, payload.ledger, policy)
                 host_ids = [i for i in host_ids if i in ok_ids]
-            bindings = skillreview.thread_bindings(priors)
+            bindings = {}
+            if reviews is None:
+                # Not the same as an empty history: no thread of the bot's own is due.
+                if reply and has_open:
+                    note("history_unreadable")
+            elif want_reply:
+                bindings = skillreview.reply_bindings(nodes, priors, payload.ledger or {}, policy)
         except (TypeError, AttributeError, KeyError, ValueError):
-            # Malformed history after the write: resolve and reply nothing.
+            # Malformed history after the write: no write on the bot's own threads.
             note("ledger_unreadable")
             ok_ids, bindings, host_ids = set(), {}, []
         by_id = {n["id"]: n for n in own if isinstance(n.get("id"), str)}
-        writes: list[tuple[str, list[str]]] = []
+        writes: list[list[tuple[str, list[str]]]] = []  # a reopen and its reply stay together
         if want_resolve:
             queued: list[str] = []
             for tid in payload.resolve or []:
@@ -2051,17 +2065,34 @@ def _publish_skill_review(
             queued += [tid for tid in host_ids if tid not in queued]
             for tid in queued:
                 argv = ["api", "graphql", "-f", f"query={RESOLVE_MUTATION}", "-F", f"id={tid}"]
-                writes.append(("resolve", argv))
+                writes.append([("resolve", argv)])
         if want_reply:
             due, others = {}, set()
             for n in nodes:
-                if skillreview.own_thread(n, policy):
+                if skillreview.bot_started(n, policy):
                     cid = skillreview.skill_reply_target(n, bindings, payload.ledger or {}, policy)
                 else:
                     cid = skillreview.other_reply_target(n, policy)
                     others.add(cid)
                 if cid is not None:
                     due[cid] = n
+
+            def add_reply(cid: int, body: str) -> None:
+                node = due.pop(cid)  # one reply per thread
+                group = []
+                if resolve and cid not in others and skillreview.can_unresolve(node):
+                    argv = [
+                        "api", "graphql", "-f", f"query={UNRESOLVE_MUTATION}",
+                        "-F", f"id={node['id']}",
+                    ]  # fmt: skip
+                    group.append(("unresolve", argv))
+                argv = [
+                    "api", "-X", "POST",
+                    f"repos/{repo}/pulls/{pr_number}/comments/{cid}/replies",
+                    "-f", f"body={body}",
+                ]  # fmt: skip
+                writes.append([*group, ("reply", argv)])
+
             other_sent = 0
             for r in payload.replies or []:
                 other = r["comment_id"] in others
@@ -2073,35 +2104,43 @@ def _publish_skill_review(
                 elif other and other_sent >= skillreview.MAX_OTHER_REPLIES:
                     note("reply_over_cap")
                 else:
-                    due.pop(r["comment_id"])  # one reply per thread
+                    body = r["body"]
                     if other:
                         other_sent += 1
                         # No mention ping in a thread someone else started.
-                        r = {**r, "body": skillreview.quiet_mentions(r["body"])}
-                    argv = [
-                        "api", "-X", "POST",
-                        f"repos/{repo}/pulls/{pr_number}/comments/{r['comment_id']}/replies",
-                        "-f", f"body={r['body']}",
-                    ]  # fmt: skip
-                    writes.append(("reply", argv))
-        # The head was checked just above; re-check every 10 thread writes.
-        for i, (what, argv) in enumerate(writes):
-            if i and i % 10 == 0 and stale():
-                break
-            try:
-                gcode, _gout, gerr = gh(argv)
-            except (FrankyError, DockerError) as exc:
-                gcode, gerr = 1, str(exc)
-            if gcode == 0:
-                if what == "resolve":
-                    resolved += 1
+                        body = skillreview.quiet_mentions(body)
+                    add_reply(r["comment_id"], body)
+            for cid in [c for c in due if c not in others]:
+                body = skillreview.fallback_reply(bindings[cid], pinned_sha, secrets)
+                if len(body) > MAX_REPLY_CHARS or not body.strip():
+                    note("reply_refused")
                 else:
-                    replied += 1
-            else:
-                click.echo(
-                    f"franky: could not {what} a thread: {redact(gerr.strip(), secrets)[:200]}",
-                    err=True,
-                )
+                    add_reply(cid, body)
+        # The head was checked just above; re-check before a group would pass 10 thread writes.
+        since = 0
+        for group in writes:
+            if since + len(group) > 10:
+                if stale():
+                    break
+                since = 0
+            since += len(group)
+            for what, argv in group:
+                try:
+                    gcode, _gout, gerr = gh(argv)
+                except (FrankyError, DockerError) as exc:
+                    gcode, gerr = 1, str(exc)
+                if gcode == 0:
+                    if what == "resolve":
+                        resolved += 1
+                    elif what == "unresolve":
+                        unresolved += 1
+                    else:
+                        replied += 1
+                else:
+                    if what == "unresolve":
+                        note("unresolve_failed")
+                    err = redact(gerr.strip(), secrets)[:200]
+                    click.echo(f"franky: could not {what} a thread: {err}", err=True)
     return result(status, reason, EXIT_SUCCESS, url, rid, event, resolved, replied)
 
 
@@ -2461,7 +2500,8 @@ def _review_ticket_context(
     is_flag=True,
     default=False,
     help="After publishing, reply once on this bot's own review threads whose finding the "
-    "re-review kept open (never twice in a row). Requires --thread; refused with --no-publish.",
+    "re-review kept open (never twice in a row; every round with --skill). Requires --thread; "
+    "refused with --no-publish.",
 )
 @click.option(
     "--skill",
@@ -2586,7 +2626,8 @@ def review_pr(
     --skill NAME --skill-policy FILE runs the team skill NAME (shipped by the profile's `team`
     setup) as the review method. The skill cannot post; the host validates the payload it
     prepares against the policy file and posts it as a COMMENT. --resolve-fixed and --reply-prior
-    then act on the skill's own lists, only on the bot's own threads. A round with nothing to post
+    then act on the skill's own lists; together they also reopen each resolved thread the bot
+    started whose finding is still open, and reply on it every round. A round with nothing to post
     ends `review_complete`. The result gains a `ledger` object. See docs/review.md.
 
     --at-sha/--diff-base (eval mode) freeze the review at a historical commit of the PR and diff
@@ -2957,6 +2998,7 @@ def review_pr(
         dismissed_out: int | None = None
         threads_resolved: int | None = None
         threads_replied: int | None = None
+        threads_unresolved: int | None = None
         findings_summary: str | None = None
         review_body: str | None = None
         checks: list | None = None
@@ -2981,6 +3023,7 @@ def review_pr(
                 review_event_out,
                 threads_resolved,
                 threads_replied,
+                threads_unresolved,
                 ledger_out,
                 skill_notes,
                 review_body,
@@ -3180,6 +3223,7 @@ def review_pr(
             dismissed_review_id=dismissed_out,
             threads_resolved=threads_resolved,
             threads_replied=threads_replied,
+            threads_unresolved=threads_unresolved,
             thread=thread_result,
             handoff=handoff,
             context_sources=context_sources,

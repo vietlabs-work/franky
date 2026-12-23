@@ -97,6 +97,9 @@ _RESULT_SCHEMA: dict = {
     "of review threads it resolved",
     "threads_replied": "integer; present ONLY when `review-pr --reply-prior` ran: the number "
     "of review threads it replied on",
+    "threads_unresolved": "integer; present ONLY when `review-pr --skill --resolve-fixed "
+    "--reply-prior` posted or checked a review round: the number of its own resolved threads it "
+    "reopened because their finding is still open",
     "ledger": {
         "kind": "string: review | terminal; present ONLY for `review-pr --skill`",
         "decision": "string; the skill's decision (first-pass | delta | second-opinion | done | "

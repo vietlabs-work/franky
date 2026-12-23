@@ -684,14 +684,19 @@ def add_signoff(
     return final
 
 
-def own_thread(node: object, policy: SkillPolicy) -> bool:
-    """An open review thread whose first comment is by the policy's bot."""
-    if not isinstance(node, dict) or node.get("isResolved") is not False:
+def bot_started(node: object, policy: SkillPolicy) -> bool:
+    """A review thread, open or resolved, whose first comment is by the policy's bot."""
+    if not isinstance(node, dict):
         return False
     comments = node.get("comments")
     nodes = comments.get("nodes") if isinstance(comments, dict) else None
     first = nodes[0] if isinstance(nodes, list) and nodes and isinstance(nodes[0], dict) else {}
     return is_bot_author(first.get("author"), policy)
+
+
+def own_thread(node: object, policy: SkillPolicy) -> bool:
+    """An open review thread whose first comment is by the policy's bot."""
+    return bot_started(node, policy) and node.get("isResolved") is False
 
 
 def thread_anchors(node: dict) -> set[tuple[str, int]]:
@@ -747,7 +752,8 @@ MAX_PENDING_RESOLVE = 20
 
 def _binding_pairs(ledgers: list[dict]) -> set[tuple[int, str]]:
     """(comment databaseId, finding id) from the `discussion_r<id>` of each finding's
-    `comment_url`. Callers pass the bot's PRIOR ledgers only: the new ledger never binds."""
+    `comment_url`. Only the bot's PRIOR ledgers bind for a resolve; `reply_bindings` alone also
+    reads the new ledger."""
     pairs = set()
     for led in ledgers:
         findings = led.get("findings") if isinstance(led, dict) else None
@@ -804,6 +810,46 @@ def thread_bindings(priors: list[dict]) -> dict[int, str | None]:
         if fid in tainted:
             out[cid] = None
     return {cid: (None if fid in tainted else fid) for cid, fid in out.items()}
+
+
+def reply_bindings(
+    nodes: list, priors: list[dict], new: dict, policy: SkillPolicy
+) -> dict[int, str | None]:
+    """`thread_bindings`, plus the bindings only the NEW ledger names. For unresolve and reply
+    only, never for a resolve.
+
+    The skill learns a thread's `comment_url` one round after it raised the finding, so with
+    prior bindings alone round 2 would stay silent. A new pair counts only when no prior ledger
+    names its comment or its finding, and when the finding is the one open unbound finding of the
+    newest usable prior ledger on the thread's anchors and the thread is the one unbound
+    bot-started thread on that finding's `loc`. Anything ambiguous or tainted adds nothing."""
+    good, tainted = _split_priors(priors)
+    out = thread_bindings(priors)
+    named = _binding_pairs(priors)
+    cids = {cid for cid, _fid in named}
+    bound = {fid for _cid, fid in named} | tainted
+    prior_loc = {
+        f["id"]: _loc(f)
+        for f in (good[-1].get("findings") or [] if good else [])
+        if isinstance(f, dict)
+        and isinstance(f.get("id"), str)
+        and f["id"] not in bound
+        and finding_state(f, policy) == "open"
+        and _loc(f) is not None
+    }
+    anchors = {
+        _first_comment_id(n): thread_anchors(n)
+        for n in nodes
+        if bot_started(n, policy) and _first_comment_id(n) not in cids | {None}
+    }
+    for cid, fid in _unique(_binding_pairs([new])).items():
+        if fid not in prior_loc or cid not in anchors:
+            continue
+        on_thread = [i for i, loc in prior_loc.items() if loc in anchors[cid]]
+        on_loc = [c for c, a in anchors.items() if prior_loc[fid] in a]
+        if on_thread == [fid] and on_loc == [cid]:
+            out[cid] = fid
+    return out
 
 
 def binding_report(priors: list[dict]) -> tuple[int, int]:
@@ -973,30 +1019,42 @@ def _ours(author: object, policy: SkillPolicy) -> bool:
 def skill_reply_target(
     node: object, bindings: dict[int, str | None], new: dict, policy: SkillPolicy
 ) -> int | None:
-    """The first-comment databaseId when a skill reply is due, else None: the bot's own open
-    thread, bound to exactly one finding the NEW ledger lists open, whose last comment is not
-    the bot's (a human or another bot is fine). Anything malformed fails closed."""
-    if not own_thread(node, policy):
+    """The first-comment databaseId when a skill reply is due, else None: a thread the bot
+    started, open or resolved, bound to exactly one finding the NEW ledger lists open. It is due
+    every round, whoever wrote the last comment. Anything malformed fails closed."""
+    if not bot_started(node, policy) or type(node.get("isResolved")) is not bool:
         return None
     cid = _first_comment_id(node)
     fid = bindings.get(cid) if cid is not None else None
     now = {f.get("id"): f for f in new.get("findings") or [] if isinstance(f, dict)}
     if fid is None or fid not in now or finding_state(now[fid], policy) != "open":
         return None
-    last = node.get("last")
-    nodes = last.get("nodes") if isinstance(last, dict) else None
-    tail = nodes[0] if isinstance(nodes, list) and len(nodes) == 1 else None
-    if not isinstance(tail, dict) or type(tail.get("databaseId")) is not int:
-        return None
-    author = tail.get("author")
-    if (
-        not isinstance(author, dict)
-        or not isinstance(author.get("__typename"), str)
-        or not isinstance(author.get("login"), str)
-        or _ours(author, policy)
-    ):
-        return None
     return cid
+
+
+def can_unresolve(node: dict) -> bool:
+    """The thread is resolved and its node id is safe to pass on."""
+    tid = node.get("id")
+    return (
+        node.get("isResolved") is True
+        and isinstance(tid, str)
+        and _THREAD_ID_RE.fullmatch(tid) is not None
+    )
+
+
+# No dot, slash or `@`: the id lands in a posted comment, so it can form no link or mention.
+_REPLY_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
+
+
+def fallback_reply(fid: object, sha: str, secrets: Iterable[str]) -> str:
+    """The host's own reply for a due thread the payload left out, final text."""
+    safe = isinstance(fid, str) and _REPLY_ID_RE.fullmatch(fid)
+    return _final(
+        f"Rechecked at {sha[:7]}: still open. Next: fix "
+        + (f"finding {fid}" if safe else "this finding")
+        + " from the latest review, or reply here with the evidence that it is wrong.",
+        secrets,
+    )
 
 
 MAX_OTHER_REPLIES = 5  # replies per round on threads someone else started

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Changed: with `--resolve-fixed --reply-prior`, a skill review now reopens a resolved thread the bot started while its finding is still open, and posts one reply on every such thread each round, also when the bot wrote the last comment or the head did not change. The host writes a standard reply when the skill leaves one out. The result gains `threads_unresolved`. A host `gh` wrapper must allow the new `UNRESOLVE_MUTATION` shape; one that refuses it gets note `unresolve_failed` and the reply is still posted. See [docs/review.md](docs/review.md#what-the-host-posts).
+
 ## [0.4.17] - 2026-12-17
 
 - Added: opt in to forwarding `NODE_AUTH_TOKEN` and `WTM_TOKEN` to Docker reviews with `FRANKY_TASK_SECRET_VARS`.
