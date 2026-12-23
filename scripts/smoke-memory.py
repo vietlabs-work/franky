@@ -183,7 +183,7 @@ def _detect_task_apparmor():
     """Match the production task profile selection without importing a measured checkout."""
     argv = ["docker", "info", "--format", "{{json .SecurityOptions}}"]
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=3)
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=10)
         options = json.loads(proc.stdout) if proc.returncode == 0 else None
     except Exception as exc:
         raise RuntimeError("could not inspect Docker security options") from exc
