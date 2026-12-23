@@ -226,6 +226,7 @@ def test_result_schemas_document_review_outputs():
         "review_id",
         "threads_resolved",
         "threads_replied",
+        "threads_unresolved",
     ):
         assert field in schema["result_schema"]
     flags = {f["name"] for f in schema["commands"]["review-pr"]["flags"]}

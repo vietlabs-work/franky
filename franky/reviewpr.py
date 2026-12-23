@@ -22,12 +22,13 @@ container is autonomous, so GitHub token permissions remain the hard external-wr
 
 `review-pr --resolve-fixed` resolves the bot's own fixed threads and `--reply-prior` replies once
 on its still-open ones. A trusted wrapper may allowlist these exact argv shapes byte for byte
-(`<o>`, `<n>`, `<N>`, `<id>`, `<cursor>`, `<repo>`, `<cid>`, `<body>` are values; `THREADS_QUERY` and
-`RESOLVE_MUTATION` are the constants below; `<cid>` is the thread's first comment databaseId):
+(`<o>`, `<n>`, `<N>`, `<id>`, `<cursor>`, `<repo>`, `<cid>`, `<body>` are values; `THREADS_QUERY`,
+`RESOLVE_MUTATION` and `UNRESOLVE_MUTATION` are the constants below; `<cid>` is the thread's first comment databaseId):
 
     gh api graphql -f query=<THREADS_QUERY> -F owner=<o> -F name=<n> -F number=<N>
     gh api graphql -f query=<THREADS_QUERY> -F owner=<o> -F name=<n> -F number=<N> -F after=<cursor>
     gh api graphql -f query=<RESOLVE_MUTATION> -F id=<id>
+    gh api graphql -f query=<UNRESOLVE_MUTATION> -F id=<id>    (`--skill` only)
     gh api -X POST repos/<repo>/pulls/<N>/comments/<cid>/replies -f body=<body>
 
 Page one omits `-F after`; later pages (at most MAX_THREAD_PAGES) add it. The read must NOT pass
@@ -72,6 +73,9 @@ SKILL_THREADS_QUERY = THREADS_QUERY.replace(
 )
 RESOLVE_MUTATION = (
     "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
+)
+UNRESOLVE_MUTATION = (
+    "mutation($id:ID!){unresolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
 )
 MAX_THREAD_PAGES = 5
 MAX_REPLY_EVIDENCE_CHARS = 600

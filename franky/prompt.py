@@ -667,6 +667,9 @@ def build_review_pr_prompt(
     return f"{persona}\n\n{task_block}{operator_setup}{ticket_block}{prior_block}\n{conventions}"
 
 
+MAX_PROMPT_REPLIES = 40  # below `skillreview.MAX_REPLIES`: one entry over it refuses the payload
+
+
 def build_skill_review_prompt(
     repo: str,
     pr_url: str,
@@ -786,8 +789,9 @@ def build_skill_review_prompt(
         "by anyone, not only the first): `gh api graphql` on `pullRequest.reviewThreads` with "
         "`comments(first:100)`, following `pageInfo` for both threads and comments until "
         "`hasNextPage` is false. A reply can fix, dispute or answer a finding, so decide each "
-        "verdict from the whole thread. If a read is incomplete, resolve nothing in that "
-        "thread.\n"
+        "verdict from the whole thread. Read every thread YOU started the same way, resolved or "
+        "not: a resolved thread is not evidence of a fix, only the code at this head is. If a "
+        "read is incomplete, resolve nothing in that thread.\n"
         "- GitHub writes fail in this container: never post, edit, reply, resolve, approve or "
         "request changes. Where the skill posts or edits something, put the exact payload in the "
         "sentinel below instead. The host validates and posts it, always as a COMMENT.\n"
@@ -807,10 +811,14 @@ def build_skill_review_prompt(
         f"Limits: body {policy.max_body_chars} characters, {policy.max_comments} comments, "
         f"{policy.max_comment_chars} characters each. {update}"
         '"resolve" may list the node id of any open thread of yours, from any round, whose '
-        'finding is cleared. "replies" holds at most one reply per open thread of yours whose '
-        "finding is still open and whose last comment is not yours (a human or another bot "
-        "posted after you); `comment_id` is the thread's first comment id, and the body starts "
-        f"`Rechecked at {head_sha[:7]}: still open.` followed by one sentence of code evidence. "
+        'finding is cleared. "replies" holds exactly one reply for EACH thread you started, '
+        "resolved or not, whose finding is still open in your new ledger, every round, even when "
+        "you wrote the last comment or the head did not change; the host reopens a resolved one. "
+        "`comment_id` is the thread's first comment id, and the body is "
+        f"`Rechecked at {head_sha[:7]}: still open. <one sentence of code evidence>. "
+        "Next: <what the author must do>.`, plus the skill's accept option when it has one. "
+        f'"replies" holds at most {MAX_PROMPT_REPLIES} entries in total, the most severe '
+        "findings first: the host posts a standard reply on each such thread you leave out. "
         '"replies" may also hold one reply per open thread SOMEONE ELSE started whose last '
         "comment is not yours, only when it helps: answer a question, or give code evidence for "
         'or against a claim. Never list such a thread in "resolve": its author resolves it. '

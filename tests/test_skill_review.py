@@ -972,7 +972,7 @@ def test_resolve_without_a_prior_ledger_resolves_nothing(monkeypatch, tmp_path):
     assert data["skill_notes"] == ["resolve_not_cleared:1"]
 
 
-def test_replies_need_a_bound_open_finding_and_a_last_comment_not_ours(monkeypatch, tmp_path):
+def test_replies_need_a_bound_open_finding_whoever_wrote_last(monkeypatch, tmp_path):
     human = {"databaseId": 101, "author": {"login": "dev", "__typename": "User"}}
     other_bot = {"databaseId": 201, "author": {"login": "author-agent", "__typename": "Bot"}}
     ours = {"databaseId": 301, "author": {"login": "acme-bot", "__typename": "Bot"}}
@@ -992,10 +992,10 @@ def test_replies_need_a_bound_open_finding_and_a_last_comment_not_ours(monkeypat
         ],
     )
     threads = [
-        node("T1", cid=100, last=human),
-        node("T2", cid=200, last=other_bot),
-        node("T3", cid=300, last=ours),
-        node("T4", cid=400, last=human),
+        node("T1", "a.py", cid=100, line=1, last=human),
+        node("T2", "b.py", cid=200, line=1, last=other_bot),
+        node("T3", "c.py", cid=300, line=1, last=ours),
+        node("T4", "d.py", cid=400, line=1, last=human),
         node("T5", cid=500, last=human),
     ]
     calls, _ = setup_run(
@@ -1007,9 +1007,11 @@ def test_replies_need_a_bound_open_finding_and_a_last_comment_not_ours(monkeypat
     assert [c[3] for c in posted] == [
         "repos/me/repo/pulls/11/comments/100/replies",
         "repos/me/repo/pulls/11/comments/200/replies",
+        "repos/me/repo/pulls/11/comments/300/replies",
     ]
     assert any(a.startswith("body=Rechecked at aaaaaaa: still open. &lt;!--") for a in posted[0])
-    assert data["threads_replied"] == 2 and data["skill_notes"] == ["reply_not_due:4"]
+    assert data["threads_replied"] == 3 and data["skill_notes"] == ["reply_not_due:3"]
+    assert "threads_unresolved" not in data  # only with --resolve-fixed too
 
 
 def test_a_quiet_round_updates_one_own_ledger_review(monkeypatch, tmp_path):
@@ -2306,7 +2308,7 @@ def test_a_reply_only_round_reads_the_prior_bindings(monkeypatch, tmp_path):
     )
     calls, _ = setup_run(
         monkeypatch, tmp_path, payload, reviews=[review_row(1, prior)],
-        threads=[node("T1", "a.py", cid=100, line=9, last=other_bot)],
+        threads=[node("T1", "a.py", cid=100, line=9, original=1, last=other_bot)],
     )  # fmt: skip
     res, data = run(tmp_path, "--thread", "--reply-prior")
     assert res.exit_code == 0, res.output
@@ -2317,10 +2319,10 @@ def test_skill_reply_target_fails_closed_on_malformed_threads():
     pol, bindings, new = policy(), {100: "a"}, ledger([finding("a")])
     ok = node(cid=100, last={"databaseId": 7, "author": {"login": "dev", "__typename": "User"}})
     assert skillreview.skill_reply_target(ok, bindings, new, pol) == 100
-    ghost = node(cid=100, last={"databaseId": 7, "author": None})
-    suffixed = node(cid=100, last={"databaseId": 7,
-                                   "author": {"login": "ACME-BOT[bot]", "__typename": "Bot"}})  # fmt: skip
-    for bad in (ghost, suffixed, {**ok, "last": {"nodes": []}}, {**ok, "last": "x"}):
+    assert skillreview.skill_reply_target({**ok, "isResolved": True}, bindings, new, pol) == 100
+    assert skillreview.skill_reply_target(node(cid=100), bindings, new, pol) == 100  # ours last
+    person = node(cid=100, login="dev", typename="User")
+    for bad in (person, {**ok, "isResolved": None}, {**ok, "comments": "x"}, None):
         assert skillreview.skill_reply_target(bad, bindings, new, pol) is None
 
 
@@ -2631,3 +2633,356 @@ def test_a_person_last_cleared_thread_forces_one_write_on_a_new_head(monkeypatch
     listed = review_payload(ledger([], round=3), resolve=["T1"])
     resolves, data, _ = _pending_case(monkeypatch, tmp_path, listed, last=human)
     assert len(resolves) == 1 and data["threads_resolved"] == 1
+
+
+# --- a finding still open: reopen its thread and reply, every round -----------------------------
+
+FALLBACK = (
+    "Rechecked at aaaaaaa: still open. Next: fix finding `a` from the latest review, or reply "
+    "here with the evidence that it is wrong."
+)
+DEV_LAST = {"databaseId": 901, "author": {"login": "dev", "__typename": "User"}}
+
+
+def still_open(monkeypatch, tmp_path, *, new=None, prior=None, threads=None, flags=None,
+               payload=None, **kw):  # fmt: skip
+    """Round 2 with finding `a` bound to comment 100 and still open. Returns (thread writes as
+    (kind, id, body), result)."""
+    new = new or ledger([bfinding("a", "a.py:1", 100)], round=2)
+    prior = prior or [ledger([bfinding("a", "a.py:1", 100)], reviewed_sha=OLD)]
+    calls, _ = setup_run(
+        monkeypatch, tmp_path, payload or review_payload(new),
+        reviews=[review_row(i, p, at=f"2026-10-0{i}T00:00:00Z") for i, p in enumerate(prior, 1)],
+        threads=threads or [node("T1", "a.py", cid=100, line=1, resolved=True)], **kw,
+    )  # fmt: skip
+    res, data = run(tmp_path, *(flags or ("--thread", "--resolve-fixed", "--reply-prior")))
+    assert res.exit_code == 0, res.output
+    out = []
+    for c in calls:
+        if c[:2] == ["api", "graphql"]:
+            kind = {cli.RESOLVE_MUTATION: "resolve", cli.UNRESOLVE_MUTATION: "unresolve"}
+            assert c[2] == "-f" and c[4] == "-F" and len(c) == 6
+            out.append((kind[c[3].removeprefix("query=")], c[5].removeprefix("id="), None))
+        elif c[3].endswith("/replies"):
+            out.append(("reply", c[3].split("/")[-2], c[5].removeprefix("body=")))
+    return out, data
+
+
+def test_the_unresolve_mutation_is_the_frozen_wrapper_shape():
+    assert cli.UNRESOLVE_MUTATION == (
+        "mutation($id:ID!){unresolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
+    )
+
+
+def test_a_resolved_thread_with_an_open_finding_is_reopened_then_gets_one_reply(
+    monkeypatch, tmp_path
+):
+    new = ledger([bfinding("a", "a.py:1", 100)], round=2)
+    body = "Rechecked at aaaaaaa: still open. Line 1 is unchanged. Next: add the check."
+    payload = review_payload(new, replies=[{"comment_id": 100, "body": body}])
+    out, data = still_open(monkeypatch, tmp_path, payload=payload)
+    assert out == [("unresolve", "T1", None), ("reply", "100", body)]
+    assert (data["threads_unresolved"], data["threads_replied"]) == (1, 1)
+    assert data["threads_resolved"] == 0 and "skill_notes" not in data
+
+
+def test_an_open_thread_gets_the_host_reply_even_when_the_bot_wrote_last(monkeypatch, tmp_path):
+    out, data = still_open(monkeypatch, tmp_path, threads=[node("T1", "a.py", cid=100, line=1)])
+    assert out == [("reply", "100", FALLBACK)]
+    assert (data["threads_unresolved"], data["threads_replied"]) == (0, 1)
+
+
+def test_a_refused_payload_reply_falls_back_to_the_host_reply(monkeypatch, tmp_path):
+    new = ledger([bfinding("a", "a.py:1", 100)], round=2)
+    payload = review_payload(new, replies=[{"comment_id": 100, "body": "x" * 2001}])
+    out, data = still_open(monkeypatch, tmp_path, payload=payload)
+    assert [w[0] for w in out] == ["unresolve", "reply"] and out[1][2] == FALLBACK
+    assert data["skill_notes"] == ["reply_refused:1"]
+
+
+def test_a_quiet_round_on_the_same_head_still_reopens_and_replies(monkeypatch, tmp_path):
+    new = ledger([bfinding("a", "a.py:1", 100)], round=2)
+    out, data = still_open(
+        monkeypatch, tmp_path, payload=review_payload(new, review=None),
+        prior=[ledger([bfinding("a", "a.py:1", 100)])],
+    )  # fmt: skip
+    assert [w[0] for w in out] == ["unresolve", "reply"]
+    assert data["skill_notes"] == ["threads_on_head_ledger:1"]
+
+
+def test_reopening_needs_the_resolve_flag_and_replying_needs_the_reply_flag(monkeypatch, tmp_path):
+    out, data = still_open(monkeypatch, tmp_path, flags=("--thread", "--reply-prior"))
+    assert [w[0] for w in out] == ["reply"] and "threads_unresolved" not in data
+    out, data = still_open(monkeypatch, tmp_path, flags=("--thread", "--resolve-fixed"))
+    assert out == [] and "threads_unresolved" not in data
+
+
+def test_round_two_accepts_a_binding_only_the_new_ledger_names(monkeypatch, tmp_path):
+    prior = [ledger([finding("a", "a.py:1")], reviewed_sha=OLD)]
+    out, _ = still_open(monkeypatch, tmp_path, prior=prior)
+    assert out == [("unresolve", "T1", None), ("reply", "100", FALLBACK)]
+
+
+def test_a_new_ledger_binding_is_refused_unless_it_is_unique_and_matches_the_thread():
+    pol = policy()
+    new = ledger([bfinding("a", "a.py:9", 100)])
+    thread = node("T1", "a.py", cid=100, line=7, original=1, resolved=True)
+
+    def bind(priors, nodes=(thread,), new=new):
+        return skillreview.reply_bindings(list(nodes), priors, new, pol).get(100)
+
+    base = ledger([finding("a", "a.py:1")])
+    assert bind([base]) == "a"  # on the original line
+    assert bind([]) is None  # an empty history binds nothing
+    assert bind([ledger([finding("a", "a.py:2")])]) is None  # the anchor does not match
+    assert bind([ledger([finding("a", "a.py:1", "fixed")])]) is None  # not open in the prior
+    assert bind([base, ledger([])]) is None  # not in the newest prior
+    # The comment, or the finding, is already bound in a prior ledger.
+    assert bind([ledger([bfinding("z", "a.py:1", 100)]), base]) is None
+    assert bind([ledger([bfinding("a", "a.py:1", 200)]), base]) is None
+    # A prior that conflicts with itself: ambiguous, or malformed (tainted).
+    both = ledger([bfinding("y", "y.py:1", 100), bfinding("z", "z.py:1", 100)])
+    assert bind([both, base]) is None
+    assert bind([ledger([finding("a", "a.py:1"), finding("a", "a.py:1")]), base]) is None
+    # Not unique: two findings on the thread, two threads on the loc, two names for the comment.
+    assert bind([ledger([finding("a", "a.py:1"), finding("b", "a.py:7")])]) is None
+    twin = node("T2", "a.py", cid=300, line=1)
+    assert bind([base], [thread, twin]) is None
+    doubled = ledger([bfinding("a", "a.py:1", 100), bfinding("b", "a.py:1", 100)])
+    assert bind([base], new=doubled) is None
+    # Never used to resolve.
+    cleared = ledger([bfinding("a", "a.py:1", 100, "fixed")])
+    assert skillreview.thread_bindings([base]) == {}
+    assert (
+        skillreview.pending_resolves([{**thread, "isResolved": False}], [base], pol, cleared) == []
+    )
+
+
+def test_an_unreadable_history_reopens_and_replies_on_nothing_of_ours(monkeypatch, tmp_path):
+    fail = (1, "", "boom")
+    out, data = still_open(monkeypatch, tmp_path, review_reads=[fail, fail])
+    assert out == [] and data["skill_notes"] == ["history_unreadable:1"]
+    assert (data["threads_unresolved"], data["threads_replied"]) == (0, 0)
+    # A history that reads as empty is not a failure.
+    calls, _ = setup_run(monkeypatch, tmp_path, review_payload(ledger()), threads=[node("T1")])
+    _res, data = run(tmp_path, "--thread", "--resolve-fixed", "--reply-prior")
+    assert data["threads_replied"] == 0 and "skill_notes" not in data
+
+
+@pytest.mark.parametrize(
+    "fid", ["a\n", "@dev", "www.example.com", "<!-- x -->", "[x](http://e.com)", "x" * 41, "", None]
+)
+def test_the_host_reply_never_quotes_an_unsafe_finding_id(fid):
+    text = skillreview.fallback_reply(fid, SHA, [])
+    assert text == FALLBACK.replace("finding `a`", "this finding")
+
+
+def test_the_host_reply_is_redacted_like_payload_text():
+    assert skillreview.fallback_reply("a", SHA, []) == FALLBACK
+    assert "sk-secret-1" not in skillreview.fallback_reply("sk-secret-1", SHA, ["sk-secret-1"])
+
+
+def test_a_cleared_or_dropped_finding_is_never_reopened(monkeypatch, tmp_path):
+    for status in ("fixed", "resolved", "wontfix"):
+        new = ledger([bfinding("a", "a.py:1", 100, status), finding("n", "n.py:1")], round=2)
+        out, data = still_open(monkeypatch, tmp_path, new=new)
+        assert out == [] and data["threads_unresolved"] == 0
+    out, _ = still_open(monkeypatch, tmp_path, new=ledger([finding("n", "n.py:1")], round=2))
+    assert out == []
+
+
+def test_a_resolved_thread_someone_else_started_is_left_alone(monkeypatch, tmp_path):
+    new = ledger([bfinding("a", "a.py:1", 100)], round=2)
+    payload = review_payload(new, replies=[{"comment_id": 100, "body": "Still open."}])
+    theirs = [node("T1", "a.py", cid=100, line=1, login="dev", typename="User", resolved=True)]
+    out, data = still_open(monkeypatch, tmp_path, payload=payload, threads=theirs)
+    assert out == [] and data["skill_notes"] == ["reply_not_due:1"]
+
+
+def test_a_failed_reopen_is_noted_and_the_reply_is_still_sent(monkeypatch, tmp_path):
+    out, data = still_open(monkeypatch, tmp_path, mutate=(1, "", "refused shape"))
+    assert [w[0] for w in out] == ["unresolve", "reply"]
+    assert data["status"] == "review_published"
+    assert (data["threads_unresolved"], data["threads_replied"]) == (0, 1)
+    assert data["skill_notes"] == ["unresolve_failed:1"]
+
+
+def test_an_unsafe_thread_id_is_not_reopened_but_gets_the_reply(monkeypatch, tmp_path):
+    bad = [node("@/etc/hosts", "a.py", cid=100, line=1, resolved=True)]
+    out, _ = still_open(monkeypatch, tmp_path, threads=bad)
+    assert [w[0] for w in out] == ["reply"]
+
+
+def test_thread_writes_run_in_order_and_a_moved_head_never_splits_a_pair(monkeypatch, tmp_path):
+    ids = range(100, 106)
+    fs = [bfinding(f"f{i}", f"f{i}.py:1", i) for i in ids]
+    done = bfinding("d", "d.py:1", 99)
+    threads = [node(f"T{i}", f"f{i}.py", cid=i, line=1, resolved=True) for i in ids]
+    threads.append(node("T99", "d.py", cid=99, line=1))
+    case = dict(
+        new=ledger([*fs, {**done, "status": "fixed"}], round=2),
+        prior=[ledger([*fs, done], reviewed_sha=OLD)],
+        threads=threads,
+    )
+    out, data = still_open(monkeypatch, tmp_path, **case)
+    pairs = [k for i in ids for k in (("unresolve", f"T{i}"), ("reply", str(i)))]
+    assert [w[:2] for w in out] == [("resolve", "T99"), *pairs]
+    assert (data["threads_unresolved"], data["threads_replied"]) == (6, 6)
+    # Four head reads come before the thread writes; the fifth is the re-check, and it moved.
+    out, data = still_open(monkeypatch, tmp_path, heads=[SHA] * 4 + ["c" * 40], **case)
+    assert [w[:2] for w in out] == [("resolve", "T99"), *pairs[:8]]  # 9 writes, no half pair
+    assert (data["threads_unresolved"], data["threads_replied"]) == (4, 4)
+
+
+def test_the_prompt_asks_for_a_reply_on_every_still_open_thread_of_its_own():
+    text = _prompt()
+    assert "a resolved thread is not evidence of a fix" in text
+    assert "exactly one reply for EACH thread you started, resolved or not" in text
+    assert "Next: <what the author must do>." in text
+    assert f"at most {prompt.MAX_PROMPT_REPLIES} entries" in text
+    assert prompt.MAX_PROMPT_REPLIES < skillreview.MAX_REPLIES
+
+
+def test_a_wrong_new_ledger_pair_is_not_trusted_as_a_prior_binding_next_round(
+    monkeypatch, tmp_path
+):
+    r1 = ledger([finding("a", "a.py:1")], round=1, reviewed_sha=OLD)
+    wrong = ledger([bfinding("a", "a.py:1", 100)], round=2, reviewed_sha=OLD)
+    r3 = ledger([bfinding("a", "a.py:1", 100)], round=3)
+    elsewhere = [node("T1", "z.py", cid=100, line=5, resolved=True)]
+    out, data = still_open(monkeypatch, tmp_path, new=wrong | {"reviewed_sha": SHA}, prior=[r1],
+                           threads=elsewhere)  # fmt: skip
+    assert out == [] and data["skill_notes"] == ["reply_unbound:1"]
+    out, data = still_open(monkeypatch, tmp_path, new=r3, prior=[r1, wrong], threads=elsewhere)
+    assert out == [] and data["skill_notes"] == ["reply_unbound:1"]
+    # The finding's loc moved with the code, but an older usable ledger still anchors the thread.
+    moved = ledger([bfinding("a", "a.py:9", 100)], round=2, reviewed_sha=OLD)
+    here = [node("T1", "a.py", cid=100, line=30, original=1, resolved=True)]
+    out, _ = still_open(monkeypatch, tmp_path, new=r3, prior=[r1, moved], threads=here)
+    assert [w[0] for w in out] == ["unresolve", "reply"]
+
+
+def test_a_new_ledger_that_contradicts_a_prior_binding_makes_it_ambiguous():
+    pol, prior = policy(), [ledger([bfinding("a", "a.py:1", 100)])]
+    nodes = [node("T1", "a.py", cid=100, line=1), node("T2", "a.py", cid=200, line=1)]
+
+    def bind(*new):
+        return skillreview.reply_bindings(nodes, prior, ledger(list(new)), pol)
+
+    assert bind(bfinding("a", "a.py:1", 100)) == {100: "a"}
+    assert bind(finding("a", "a.py:1")) == {100: "a"}  # it names no comment: no conflict
+    assert bind(finding("a", "a.py:1"), bfinding("b", "b.py:1", 100)) == {100: None}
+    assert bind(bfinding("a", "a.py:1", 200)) == {100: None}
+
+
+def test_a_round_that_cannot_answer_an_open_finding_is_refused(monkeypatch, tmp_path):
+    led = ledger([bfinding("a", "a.py:1", 100)], round=2)
+    quiet = review_payload(led, review=None)
+    at_head, old = ledger([bfinding("a", "a.py:1", 100)]), ledger(reviewed_sha=OLD)
+    both = ("--thread", "--resolve-fixed", "--reply-prior")
+    halt = {**DONE, "decision": "halt"}
+
+    def outcome(payload, prior, flags=both, reads=None):
+        calls, _ = setup_run(monkeypatch, tmp_path, payload, reviews=[review_row(1, prior)],
+                             review_reads=reads)  # fmt: skip
+        res, data = run(tmp_path, *flags)
+        refused = "skill_open_unanswered" in data["reason"]
+        assert not refused or (res.exit_code == 7 and not calls)
+        assert refused or res.exit_code == 0, res.output
+        return refused
+
+    assert outcome(DONE, old) and outcome(DONE, at_head)
+    assert outcome(quiet, old) and not outcome(quiet, at_head)  # the head ledger is the proof
+    assert not outcome(review_payload(led), old)
+    for decision in ("halt", "skip", "author-mode", "not-reviewable"):
+        assert not outcome({**halt, "decision": decision}, old)
+    for flags in (both[:2], (both[0], both[2])):
+        assert not outcome(DONE, old, flags)
+    assert not outcome(DONE, ledger([finding("a", status="fixed")], reviewed_sha=OLD))
+    assert not outcome(DONE, old, reads=[(1, "", "boom")])  # unreadable: nothing is owed
+
+
+def _many(n):
+    fs = [bfinding(f"f{i}", f"f{i}.py:1", 1000 + i) for i in range(n)]
+    return dict(
+        new=ledger(fs, round=2),
+        prior=[ledger(fs, reviewed_sha=OLD)],
+        threads=[node(f"T{i}", f"f{i}.py", cid=1000 + i, line=1) for i in range(n)],
+    )
+
+
+def test_own_replies_are_capped_with_the_payload_replies_first(monkeypatch, tmp_path):
+    case = _many(52)
+    payload = review_payload(case["new"], replies=[{"comment_id": 1051, "body": "Mine."}])
+    big = {"max_body_chars": 60000}
+    monkeypatch.setitem(run.__kwdefaults__, "policy_over", big)
+    out, data = still_open(monkeypatch, tmp_path, payload=payload, **case)
+    assert len(out) == skillreview.MAX_OWN_REPLIES == data["threads_replied"]
+    assert out[0] == ("reply", "1051", "Mine.")
+    assert data["skill_notes"] == ["reply_over_cap:2"]
+
+
+def _failing_writes(monkeypatch, tmp_path, fail, case, **kw):
+    """Run `case` with every `gh` call that `fail` matches refused; returns the thread writes."""
+    real_setup = setup_run
+
+    def setup(*a, **k):
+        calls, seen = real_setup(*a, **k)
+        inner = cli.run_gh
+
+        def gh(args, e, **kwargs):
+            got = inner(args, e, **kwargs)
+            return (1, "", "refused") if fail(args) else got
+
+        monkeypatch.setattr(cli, "run_gh", gh)
+        return calls, seen
+
+    monkeypatch.setitem(globals(), "setup_run", setup)
+    return still_open(monkeypatch, tmp_path, **case, **kw)
+
+
+def test_three_failed_replies_in_a_row_stop_the_batch(monkeypatch, tmp_path):
+    out, data = _failing_writes(
+        monkeypatch, tmp_path, lambda a: a[3].endswith("/replies"), _many(6)
+    )
+    assert len(out) == 3 and data["threads_replied"] == 0
+    assert data["status"] == "review_published"
+    assert data["skill_notes"] == ["thread_writes_stopped:3"]
+
+
+def test_three_refused_resolves_skip_only_the_remaining_resolves(monkeypatch, tmp_path):
+    case = _many(6)
+    fs = [{**f, "status": "fixed"} if i < 5 else f for i, f in enumerate(case["new"]["findings"])]
+    case["new"] = ledger(fs, round=2)
+    refused = f"query={cli.RESOLVE_MUTATION}"
+    out, data = _failing_writes(monkeypatch, tmp_path, lambda a: refused in a, case)
+    assert [w[0] for w in out] == ["resolve"] * 3 + ["reply"] and out[-1][1] == "1005"
+    assert (data["threads_resolved"], data["threads_replied"]) == (0, 1)
+    assert data["skill_notes"] == ["thread_writes_stopped:2"]
+
+
+def test_refused_reopens_never_stop_the_batch(monkeypatch, tmp_path):
+    case = _many(6)
+    case["threads"] = [{**n, "isResolved": True} for n in case["threads"]]
+    out, data = still_open(monkeypatch, tmp_path, mutate=(1, "", "refused"), **case)
+    assert len(out) == 12 and data["threads_replied"] == 6
+    assert data["skill_notes"] == ["unresolve_failed:6"]
+
+
+@pytest.mark.parametrize("body", ["a\0b", "a\ud800b"])
+def test_an_unsendable_reply_body_uses_the_host_reply(monkeypatch, tmp_path, body):
+    new = ledger([bfinding("a", "a.py:1", 100)], round=2)
+    payload = review_payload(new, replies=[{"comment_id": 100, "body": body}])
+    out, data = still_open(monkeypatch, tmp_path, payload=payload)
+    assert [w[0] for w in out] == ["unresolve", "reply"] and out[1][2] == FALLBACK
+    assert data["skill_notes"] == ["reply_refused:1"]
+
+
+def test_a_value_error_from_one_thread_write_does_not_abort_the_rest(monkeypatch, tmp_path):
+    def boom(args):
+        if args[3].endswith("/1000/replies"):
+            raise ValueError("embedded null byte")
+        return False
+
+    out, data = _failing_writes(monkeypatch, tmp_path, boom, _many(3))
+    assert len(out) == 3 and data["threads_replied"] == 2
