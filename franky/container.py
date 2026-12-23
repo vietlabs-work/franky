@@ -1439,7 +1439,8 @@ def _storage_helper_argv(task: str, image: str, volumes: list[str], lifetime: in
 def _storage_helper_sample(helper: str, runner) -> tuple[int, int]:
     script = (
         "set -eo pipefail\n"
-        "du -skx /data/work /data/home /data/tmp | awk '{n += $1} END {print n}'\n"
+        # Killing `docker exec` leaves its process running, so `du` ends itself before a retry.
+        "timeout -s KILL 9 du -skx /data/work /data/home /data/tmp | awk '{n += $1} END {print n}'\n"
         "df -Pk /data/home | awk 'NR==2 {print $4}'"
     )
     proc = runner(
@@ -1461,6 +1462,10 @@ def _remove_volumes(volumes: list[str], runner) -> None:
         pass
 
 
+# A loaded host or a file deleted during `du` can fail one sample of a healthy task.
+_STORAGE_SAMPLE_ATTEMPTS = 3
+
+
 def _watch_storage(
     task: str,
     image: str,
@@ -1473,7 +1478,8 @@ def _watch_storage(
     """Stop excess disk use. This five-second watchdog is not a filesystem quota.
 
     Keep 1 GiB free for other containers. A fast writer can overshoot between samples;
-    the Docker VM disk limit remains the final disk boundary.
+    the Docker VM disk limit remains the final disk boundary. Disk use that stays unmeasured for
+    _STORAGE_SAMPLE_ATTEMPTS samples in a row stops the task.
     """
     helper = f"{task}-disk"
     volumes: list[str] = []
@@ -1512,8 +1518,21 @@ def _watch_storage(
         if getattr(started, "returncode", 1) != 0:
             raise ValueError("could not start task storage helper")
 
+        failed_samples = 0
         while not stop.is_set():
-            used, free = _storage_helper_sample(helper, runner)
+            try:
+                used, free = _storage_helper_sample(helper, runner)
+            except Exception:
+                failed_samples += 1
+                if (
+                    failed_samples == _STORAGE_SAMPLE_ATTEMPTS
+                    or _container_running_state(task, runner) is False
+                ):
+                    raise
+                if stop.wait(5):
+                    return
+                continue
+            failed_samples = 0
             message = (
                 "franky: task exceeded its disk budget"
                 if used > disk_mb * 1024
